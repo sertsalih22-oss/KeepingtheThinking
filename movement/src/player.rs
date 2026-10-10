@@ -1,0 +1,2758 @@
+use core::time;
+
+use bevy::prelude::*;
+use crate::colliders::MovementWorld;
+
+pub const TILE: f32 = 16.0;
+
+// Zıplamanın tasarım düğmeleri: yükseklik ve tepeye çıkış süresi. Yerçekimi ve
+// kalkış hızı bunlardan türetilir, elle girilmez.
+// 64 Hz'te adım adım integrasyon tepeyi yaklaşık %6 alçaltır: 3.3 tile hedefi
+// oyunda yaklaşık 3.1 tile verir (3 tile'lık bloğa basılır, 7 tile'lık tavana değmez).
+pub const JUMP_HEIGHT: f32 = 3.3 * TILE;
+// Gövde (sprite) 2x4 tile, çarpışma kutusu 1.6x3.8 tile.
+pub const PLAYER_BODY_SIZE: Vec2 = Vec2::new(2.0 * TILE, 4.0 * TILE);
+pub const PLAYER_HALF_SIZE: Vec2 = Vec2::new(0.8 * TILE, 1.9 * TILE);
+pub const JUMP_TIME_TO_APEX: f32 = 0.27;
+// Aşağı + zıplama ile platformdan inerken platformların yok sayıldığı süre (sn).
+pub const DROP_THROUGH_TIME: f32 = 0.15;
+
+// Kenara tutunma düğmeleri.
+// Kenarın üst yüzeyi ayakların en fazla bu kadar yukarısındaysa yakalanır (göğüs hizası).
+pub const LEDGE_MAX_RISE: f32 = 3.0 * TILE;
+// Oyuncunun ön yüzü ile kenar arasındaki en büyük yatay boşluk (px).
+pub const LEDGE_GRAB_REACH: f32 = 2.0;
+// Yakalamadan üstte ayakta durmaya kadar geçen süre (sn).
+pub const LEDGE_CLIMB_TIME: f32 = 0.3;
+// Tırmanış kesildikten sonra yeniden tutunmanın yasak olduğu süre (sn).
+pub const LEDGE_LOCKOUT_TIME: f32 = 0.3;
+
+// Yuvarlanma (roll) düğmeleri: mesafe ve süre. Hız bunlardan türetilir, elle girilmez.
+pub const ROLL_DISTANCE: f32 = 5.0 * TILE;
+pub const ROLL_TIME: f32 = 0.35;
+pub const ROLL_SPEED: f32 = ROLL_DISTANCE / ROLL_TIME;
+// Yuvarlanırken çarpışma kutusu 1.6x1.8 tile: ayaktaki oyuncunun (3.8 tile)
+// sığmadığı 2 tile'lık boşluktan geçer.
+pub const ROLL_HALF_SIZE: Vec2 = Vec2::new(0.8 * TILE, 0.9 * TILE);
+// Ayağa kalktıktan sonra yeniden yuvarlanmanın yasak olduğu süre (sn).
+pub const ROLL_COOLDOWN: f32 = 0.3;
+// Tuşa erken basılırsa isteğin bekletildiği süre (sn).
+pub const ROLL_BUFFER_TIME: f32 = 0.1;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Roll {
+    // -1 sol, +1 sağ. Başlangıçta kilitlenir, yuvarlanırken değişmez.
+    pub dir: f32,
+    pub elapsed: f32,
+    // Yuvarlanma başlamadan önceki kutu: ayağa kalkarken buna dönülür.
+    pub stand_half_size: Vec2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LedgeClimb {
+    pub from: Vec2,
+    pub to: Vec2,
+    pub elapsed: f32,
+}
+
+impl LedgeClimb {
+    // Önce dikey, sonra yatay (L yolu): oyuncu köşenin içinden geçmez.
+    pub fn position(&self) -> Vec2 {
+        let rise = self.to.y - self.from.y;
+        let run = self.to.x - self.from.x;
+        let total = rise.abs() + run.abs();
+        if total <= 0.0 {
+            return self.to;
+        }
+        let travelled = (self.elapsed / LEDGE_CLIMB_TIME).clamp(0.0, 1.0) * total;
+        if travelled < rise.abs() {
+            Vec2::new(self.from.x, self.from.y + travelled * rise.signum())
+        } else {
+            Vec2::new(self.from.x + (travelled - rise.abs()) * run.signum(), self.to.y)
+        }
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.elapsed >= LEDGE_CLIMB_TIME
+    }
+}
+
+// `center` merkezli kutu hiçbir engelle çakışmıyorsa true. Kenar kenara temas çakışma sayılmaz.
+pub fn rect_is_free(center: Vec2, half_size: Vec2, blocking: &[Rect]) -> bool {
+    let probe = Rect::from_center_half_size(center, half_size - Vec2::splat(0.1));
+    blocking.iter().all(|b| probe.intersect(*b).is_empty())
+}
+
+pub fn find_ledge_target(
+    pos: Vec2,
+    half_size: Vec2,
+    facing: f32,
+    grabbable: &[Rect],
+    blocking: &[Rect],
+) -> Option<Vec2> {
+    // =========================================================================
+    // 🎯 [GÖREV: Kenara Tutunma / Kenar Arama - MUSTAFA'NIN SAHASI]
+    // Girdi: pos (oyuncu merkezi), half_size, facing (-1 sol, +1 sağ, 0 yok),
+    //        grabbable (tutunulabilen karolar), blocking (engeller)
+    // Kural: Oyuncunun yakalayabileceği kenarın ÜSTÜNDE duracağı merkez konumu döndür.
+    // 0. facing 0 ise None.
+    // 1. Yatay: karonun oyuncuya bakan kenarı ile oyuncunun ön yüzü arasındaki boşluk
+    //    (bakış yönünde ölçülür) -half_size.x ile LEDGE_GRAB_REACH arasında olmalı.
+    // 2. Dikey: karonun üstü ayaklardan yukarıda (> 0) ve en fazla LEDGE_MAX_RISE yukarıda.
+    // 3. Hedef: x = bakan kenar + facing * half_size.x, y = karonun üstü + half_size.y.
+    // 4. Hedefte yer olmalı: rect_is_free(hedef, half_size, blocking).
+    // 5. Yol açık olmalı: oyuncunun kendi sütununda hedef yüksekliği de boş olmalı:
+    //    rect_is_free((pos.x, hedef.y), half_size, blocking).
+    // 6. Birden fazla aday varsa en alçak hedefi (en küçük y) seç. Aday yoksa None.
+    // =========================================================================
+    if facing == 0.0 { return None;}
+    let feet = pos.y - half_size.y;
+    let side = pos.x + facing*half_size.x;
+    let mut best: Option<Vec2> = None;
+    for tile in grabbable{
+        let near_edge = if facing > 0.0 {tile.min.x} else {tile.max.x};
+        let gap = (near_edge - side) * facing;
+        if gap < -half_size.x || gap > LEDGE_GRAB_REACH{continue;}
+        let rise = tile.max.y -feet;
+        if rise <= 0.0 || rise > LEDGE_MAX_RISE{ continue;}  
+        let target = Vec2::new(near_edge + facing * half_size.x, tile.max.y + half_size.y);
+        if !rect_is_free(target, half_size, blocking) {continue;}
+        if !rect_is_free(Vec2::new(pos.x, target.y), half_size, blocking) {continue;}
+        if best.map_or(true, |b| target.y < b.y) {
+            best = Some(target);
+        }
+    }
+    best
+}
+
+pub fn stand_up_position(
+    pos: Vec2,
+    roll_half: Vec2,
+    stand_half: Vec2,
+    blocking: &[Rect],
+) -> Option<Vec2> {
+    // =========================================================================
+    // 🎯 [GÖREV: Yuvarlanma / Ayağa Kalkma Yeri - MUSTAFA'NIN SAHASI]
+    // Girdi: pos (yuvarlanan oyuncunun merkezi), roll_half (şimdiki küçük kutu),
+    //        stand_half (dönülecek ayaktaki kutu), blocking (engeller)
+    // Kural: Oyuncu bu noktada ayağa kalkarsa merkezinin olacağı konumu döndür.
+    // 1. Ayaklar yerinden oynamaz: ayak y'si = pos.y - roll_half.y.
+    // 2. Ayaktaki merkez: x aynı, y = ayak y'si + stand_half.y.
+    // 3. Ayaktaki kutu orada boşsa (rect_is_free(merkez, stand_half, blocking))
+    //    Some(merkez), değilse None.
+    // 4. Boyutları parametrelerden oku: PLAYER_HALF_SIZE / ROLL_HALF_SIZE sabitlerini kullanma.
+    // =========================================================================
+    let feet = pos.y - roll_half.y;
+    let stand_pos = Vec2::new(pos.x , (feet + stand_half.y));
+    if rect_is_free(stand_pos, stand_half, blocking){
+        Some(stand_pos)
+    } else {
+        None
+    }
+
+}
+
+pub fn jump_gravity(height: f32, time_to_apex: f32) -> f32 {
+    // =========================================================================
+    // 🎯 [GÖREV: Zıplama 3 Tile / Yerçekimi - MUSTAFA'NIN SAHASI]
+    // Girdi: height (px), time_to_apex (sn)
+    // Kural: Tepe noktasında dikey hız sıfırdır. Sabit ivmeyle `time_to_apex`
+    // sürede tam `height` kadar yükselten yerçekimini (px/sn², pozitif) döndür.
+    // =========================================================================
+    2.0 * height/ (time_to_apex* time_to_apex)
+
+}
+
+pub fn jump_velocity(height: f32, time_to_apex: f32) -> f32 {
+    // =========================================================================
+    // 🎯 [GÖREV: Zıplama 3 Tile / Kalkış Hızı - MUSTAFA'NIN SAHASI]
+    // Girdi: height (px), time_to_apex (sn)
+    // Kural: jump_gravity ile aynı yerçekimi altında, tepeye tam `time_to_apex`
+    // sürede varan kalkış hızını (px/sn, pozitif) döndür.
+    // =========================================================================
+    2.0 * height / time_to_apex 
+}
+
+#[derive(Component)]
+pub struct Player {
+    pub speed: f32,
+    pub jump_power: f32,
+    pub velocity: Vec2,
+    pub is_grounded: bool,
+    pub jump_buffer: f32,
+    pub half_size: Vec2,
+    // > 0 iken tek yönlü platformlar oyuncu için yok sayılır (platformdan inme).
+    pub drop_through_timer: f32,
+    // Basılı yön tuşu: -1 sol, 0 yok, +1 sağ. Duvara dayanınca sıfırlanan velocity.x'in aksine niyeti taşır.
+    pub move_dir: f32,
+    // Some iken oyuncu kenara tırmanıyor: yerçekimi ve çarpışma onu atlar.
+    pub ledge_climb: Option<LedgeClimb>,
+    // > 0 iken yeni tutunma başlamaz.
+    pub ledge_lockout: f32,
+    // Some iken oyuncu yuvarlanıyor: half_size küçülmüştür, yatay hızı roll yönetir.
+    pub roll: Option<Roll>,
+    // > 0 iken bekleyen bir yuvarlanma isteği var.
+    pub roll_buffer: f32,
+    // > 0 iken yeni yuvarlanma başlamaz.
+    pub roll_cooldown: f32,
+    // Son basılan yön: -1 sol, +1 sağ. Yön tuşu bırakılınca move_dir'in aksine sıfırlanmaz.
+    pub facing: f32,
+}
+
+impl Player {
+    // Hasar gibi dış etkenler tırmanışı keser: oyuncu olduğu yerden düşer ve
+    // kısa süre yeniden tutunamaz.
+    pub fn interrupt_ledge_climb(&mut self) {
+        if self.ledge_climb.take().is_some() {
+            self.ledge_lockout = LEDGE_LOCKOUT_TIME;
+            self.is_grounded = false;
+        }
+    }
+}
+
+impl Default for Player {
+    fn default() -> Self {
+        Self {
+            speed: 96.0,
+            jump_power: jump_velocity(JUMP_HEIGHT, JUMP_TIME_TO_APEX),
+            velocity: Vec2::ZERO,
+            is_grounded: false,
+            jump_buffer: 0.0,
+            drop_through_timer: 0.0,
+            move_dir: 0.0,
+            ledge_climb: None,
+            ledge_lockout: 0.0,
+            roll: None,
+            roll_buffer: 0.0,
+            roll_cooldown: 0.0,
+            facing: 1.0,
+            half_size: PLAYER_HALF_SIZE,
+        }
+    }
+}
+
+#[derive(Default, Bundle)]
+pub struct PlayerBundle {
+    pub player: Player,
+}
+
+pub struct PlayerPlugin;
+
+impl Plugin for PlayerPlugin {
+    fn build(&self, app: &mut App) {
+        // init_player runs in Update, Added<Player> ensures it only fires once after spawning.
+        app.add_systems(Update, (init_player, draw_player_debug, sync_player_body));
+// =========================================================================
+// 🎯 [GÖREV: Sistemleri Zincirleme (System Ordering) - MUSTAFA'NIN SAHASI]
+// Kural: player_input, player_gravity_and_jump ve player_physics_sweep 
+// sistemlerini FixedUpdate içinde sırasıyla çalışacak şekilde (chain) ekle.
+// =========================================================================
+        app.add_systems(FixedUpdate,(
+            player_input,
+            // =========================================================================
+            // 🎯 [GÖREV: Yuvarlanma / Zincire Ekleme - MUSTAFA'NIN SAHASI]
+            // Girdi: player_roll sistemi, bu FixedUpdate zinciri
+            // Kural: player_roll'u tam bu satıra ekle.
+            // 1. player_input'tan SONRA: roll_buffer ve move_dir taze olmalı, roll
+            //    player_input'un yazdığı velocity.x'i ezebilmeli.
+            // 2. player_gravity_and_jump'tan ÖNCE: aynı adımda basılan zıplamayı roll
+            //    bastırmalı, player_physics_sweep oyuncuyu roll hızıyla taşımalı.
+            // Doğrulama: cargo test roll_plugin
+            // =========================================================================
+            player_gravity_and_jump,
+            player_physics_sweep,
+            player_ledge_climb,
+        ).chain().run_if(players_adopted_by_world));
+    }
+}
+
+// Oyuncu ilk karelerde hâlâ level yükleyicinin bir layer'ının çocuğu olabilir: Transform'u level-lokaldir
+// ve duvarların GlobalTransform'u henüz yayılmamıştır. Fizik bu pencerede koşarsa
+// oyuncu çarpışmasız düşer, sonra zeminin içine gömülü olarak dünyaya taşınır.
+// Dünya entity'sine evlat edinilene kadar oyuncu sistemleri bekler.
+fn players_adopted_by_world(
+    players: Query<&ChildOf, With<Player>>,
+    worlds: Query<(), With<MovementWorld>>,
+) -> bool {
+    players.iter().all(|child_of| worlds.contains(child_of.parent()))
+}
+
+fn init_player(
+    mut commands: Commands,
+    mut query: Query<(Entity, &mut Transform), Added<Player>>,
+) {
+    for (entity, mut transform) in &mut query {
+        transform.translation.y += 48.0;
+        //commands.entity(entity).remove_parent_in_place();
+        commands.entity(entity).with_children(|parent| {
+            parent.spawn((
+                PlayerBody,
+                Sprite {
+                    color: Color::srgb(0.2, 0.8, 0.2), // Yesil renk
+                    custom_size: Some(PLAYER_BODY_SIZE),
+                    ..default()
+                },
+                // Gövdenin tabanı çarpışma kutusunun tabanıyla hizalı.
+                Transform::from_xyz(0.0, PLAYER_BODY_SIZE.y / 2.0 - PLAYER_HALF_SIZE.y, 0.0),
+            ));
+        });
+    }
+}
+
+// Oyuncunun görünen gövdesi (çocuk sprite).
+#[derive(Component)]
+pub struct PlayerBody;
+
+// Gövdenin, verilen çarpışma kutusuna oturan lokal Transform'u: kutu küçülünce
+// gövde aynı oranda ölçeklenir, tabanı kutunun tabanıyla hizalı kalır.
+pub fn player_body_transform(half_size: Vec2) -> Transform {
+    let scale = half_size / PLAYER_HALF_SIZE;
+    Transform::from_xyz(0.0, PLAYER_BODY_SIZE.y * scale.y / 2.0 - half_size.y, 0.0)
+        .with_scale(scale.extend(1.0))
+}
+
+// Görsel senkron fizikten ayrı: kare başına bir kez, Update'te.
+fn sync_player_body(
+    players: Query<&Player>,
+    mut bodies: Query<(&ChildOf, &mut Transform), With<PlayerBody>>,
+) {
+    for (child_of, mut transform) in &mut bodies {
+        if let Ok(player) = players.get(child_of.parent()) {
+            *transform = player_body_transform(player.half_size);
+        }
+    }
+}
+
+pub fn sweep_aabb<W, P, IW, IP>(
+    pos: Vec2,
+    velocity: Vec2,
+    half_size: Vec2,
+    dt: f32,
+    get_walls: W,
+    get_platforms: P,
+) -> (Vec2, Vec2, bool)
+where
+    W: Fn() -> IW,
+    P: Fn() -> IP,
+    IW: Iterator<Item = Rect>,
+    IP: Iterator<Item = Rect>,
+{
+    let delta = velocity * dt;
+    let mut resolved_pos = pos;
+    let mut resolved_vel = velocity;
+    let mut is_grounded = false;
+
+    // Resolve X
+    if delta.x != 0.0 {
+        let mut min_t = 1.0;
+        let mut hit_normal_x = 0.0;
+        
+        let p_rect = Rect::from_center_half_size(Vec2::new(pos.x, pos.y), half_size);
+        
+        for w_rect in get_walls() {
+            let expanded = Rect::from_center_half_size(
+                w_rect.center(),
+                w_rect.half_size() + half_size - Vec2::new(0.5, 0.5),
+            );
+            
+            if delta.x > 0.0 && p_rect.max.x <= w_rect.min.x {
+                let t = (w_rect.min.x - p_rect.max.x) / delta.x;
+                if t >= 0.0 && t < min_t && p_rect.center().y < expanded.max.y && p_rect.center().y > expanded.min.y {
+                    min_t = t;
+                    hit_normal_x = -1.0;
+                }
+            } else if delta.x < 0.0 && p_rect.min.x >= w_rect.max.x {
+                let t = (w_rect.max.x - p_rect.min.x) / delta.x;
+                if t >= 0.0 && t < min_t && p_rect.center().y < expanded.max.y && p_rect.center().y > expanded.min.y {
+                    min_t = t;
+                    hit_normal_x = 1.0;
+                }
+            }
+        }
+        
+        if min_t < 1.0 {
+            resolved_pos.x += delta.x * min_t + hit_normal_x * 0.01;
+            resolved_vel.x = 0.0;
+        } else {
+            resolved_pos.x += delta.x;
+        }
+    }
+
+    // Resolve Y
+    if delta.y != 0.0 {
+        let mut min_t = 1.0;
+        let mut hit_normal_y = 0.0;
+        
+        let p_rect = Rect::from_center_half_size(Vec2::new(resolved_pos.x, pos.y), half_size);
+        
+        for w_rect in get_walls() {
+            let expanded = Rect::from_center_half_size(
+                w_rect.center(),
+                w_rect.half_size() + half_size - Vec2::new(0.5, 0.5),
+            );
+            
+            if delta.y > 0.0 && p_rect.max.y <= w_rect.min.y {
+                let t = (w_rect.min.y - p_rect.max.y) / delta.y;
+                if t >= 0.0 && t < min_t && p_rect.center().x < expanded.max.x && p_rect.center().x > expanded.min.x {
+                    min_t = t;
+                    hit_normal_y = -1.0;
+                }
+            } else if delta.y < 0.0 && p_rect.min.y >= w_rect.max.y {
+                let t = (w_rect.max.y - p_rect.min.y) / delta.y;
+                if t >= 0.0 && t < min_t && p_rect.center().x < expanded.max.x && p_rect.center().x > expanded.min.x {
+                    min_t = t;
+                    hit_normal_y = 1.0;
+                }
+            }
+        }
+        
+        if delta.y < 0.0 {
+            for p_rect_wall in get_platforms() {
+                let expanded = Rect::from_center_half_size(
+                    p_rect_wall.center(),
+                    p_rect_wall.half_size() + half_size - Vec2::new(0.1, 0.1),
+                );
+                
+                if p_rect.min.y >= p_rect_wall.max.y {
+                    let t = (p_rect_wall.max.y - p_rect.min.y) / delta.y;
+                    if t >= 0.0 && t < min_t && p_rect.center().x < expanded.max.x && p_rect.center().x > expanded.min.x {
+                        min_t = t;
+                        hit_normal_y = 1.0;
+                    }
+                }
+            }
+        }
+        
+        if min_t < 1.0 {
+            resolved_pos.y += delta.y * min_t + hit_normal_y * 0.01;
+            if hit_normal_y == 1.0 {
+                is_grounded = true;
+            }
+            resolved_vel.y = 0.0;
+        } else {
+            resolved_pos.y += delta.y;
+        }
+    }
+
+    (resolved_pos, resolved_vel, is_grounded)
+}
+
+pub fn resolve_overlaps(
+    pos: Vec2,
+    half_size: Vec2,
+    walls: impl Iterator<Item = Rect>,
+) -> (Vec2, bool) {
+// =========================================================================
+// 🎯 [GÖREV: Çarpışma Ayrıştırma (Depenetration / Push-Out) - MUSTAFA'NIN SAHASI]
+// Girdi: pos (Vec2), half_size (Vec2), walls (impl Iterator<Item = Rect>)
+// Kural: 
+// 1. Oyuncu bir duvar kutusu ile çakışıyorsa (AABB overlap_x > 0.0 ve overlap_y > 0.0),
+//    minimum örtüşme ekseninde (en sığ yönde) duvarın dışına itilmelidir.
+// 2. Yukarı doğru itilirse (zemine basma) bool bayrağı `true` dönmelidir.
+// 3. Çakışma yoksa pos aynen dönmeli, bool `false` olmalıdır.
+// =========================================================================
+    let mut current_pos = pos;
+    let mut pushed_up = false;
+    for wall in walls {
+        let delta = current_pos - wall.center();
+        let total_half = half_size + wall.half_size();
+        let overlap_x = total_half.x - delta.x.abs();
+        let overlap_y = total_half.y - delta.y.abs();
+        if overlap_x> 0.0 && overlap_y > 0.0 {
+            if overlap_y < overlap_x {
+                if delta.y > 0.0 {
+                    current_pos.y += overlap_y;
+                    pushed_up = true;
+                } else {
+                    current_pos.y -= overlap_y;
+                }
+            }
+            else {
+                if delta.x > 0.0{
+                    current_pos.x += overlap_x;
+                }
+                else {
+                    current_pos.x -= overlap_x;
+                }
+            }
+            
+        }
+    }
+    return(current_pos,pushed_up);
+}
+
+pub fn player_input(
+    keyboard: Res<ButtonInput<KeyCode>>,
+    mut query: Query<(&mut Transform, &mut Player)>,
+) {
+// =========================================================================
+// 🎯 [GÖREV: Input (Girdi) Sistemi - MUSTAFA'NIN SAHASI]
+// Kural: Klavyeyi oku (A/D, Sol/Sağ). Yalnızca player.velocity.x'i belirle 
+// ve zıplama tuşuna basıldıysa jump_buffer'ı ayarla. Başka hiçbir şeye dokunma.
+// =========================================================================
+    
+    for (mut transform, mut player) in &mut query {
+        //let pos_global = global_transform.translation().truncate();
+        
+
+        let mut direction = 0.0;
+        if keyboard.pressed(KeyCode::ArrowLeft) || keyboard.pressed(KeyCode::KeyA) {
+            direction -= 1.0;
+        }
+        if keyboard.pressed(KeyCode::ArrowRight) || keyboard.pressed(KeyCode::KeyD) {
+            direction += 1.0;
+        }
+        
+        player.velocity.x = direction * player.speed;
+        player.move_dir = direction;
+        if direction != 0.0 {
+            player.facing = direction;
+        }
+        if keyboard.just_pressed(KeyCode::ShiftLeft) || keyboard.just_pressed(KeyCode::KeyL) {
+            player.roll_buffer = ROLL_BUFFER_TIME;
+        }
+
+        // =========================================================================
+        // 🎯 [GÖREV: Platformdan İnme / Girdi - MUSTAFA'NIN SAHASI]
+        // Girdi: keyboard, player.jump_buffer, player.drop_through_timer
+        // Kural: Aşağı tuşu (S ya da ArrowDown) basılıyken zıplama tuşuna
+        // basılırsa zıplama YERİNE inme isteği yaz: drop_through_timer'ı
+        // DROP_THROUGH_TIME yap, jump_buffer'a dokunma. Aşağı tuşu basılı
+        // değilse eski davranış: jump_buffer = 0.15.
+        // =========================================================================
+        let down_held = keyboard.pressed(KeyCode::KeyS) || keyboard.pressed(KeyCode::ArrowDown);
+        if keyboard.just_pressed(KeyCode::Space) || keyboard.just_pressed(KeyCode::ArrowUp) || keyboard.just_pressed(KeyCode::KeyW) {
+            if down_held {player.drop_through_timer = DROP_THROUGH_TIME;} else {player.jump_buffer = 0.15;}
+        }
+
+        // GLOBAL COORDINATE PHYSICS
+        
+    }
+}
+
+pub fn player_gravity_and_jump(
+    time: Res<Time<Fixed>>, // BİLGİ HAPI: Res<Time> değil, Fixed zaman kancası!
+    mut query: Query<&mut Player>,
+) {
+// =========================================================================
+// 🎯 [GÖREV: Yerçekimi ve Zıplama Sistemi - MUSTAFA'NIN SAHASI]
+// Kural: Player'ın y eksenindeki hızını (velocity.y) gravity ve jump_buffer 
+// kurallarına göre güncelle. dt olarak time.delta_secs() kullan.
+// =========================================================================
+    let dt = time.delta_secs();
+    let gravity = jump_gravity(JUMP_HEIGHT, JUMP_TIME_TO_APEX);
+    for mut player in &mut query{
+        if player.ledge_climb.is_some() {
+            continue; // tırmanırken konumu player_ledge_climb yönetir
+        }
+        // =========================================================================
+        // 🎯 [GÖREV: Platformdan İnme / Sayaç - MUSTAFA'NIN SAHASI]
+        // Girdi: player.drop_through_timer, player.is_grounded, dt
+        // Kural: Sayaç pozitifse dt kadar azalt. Sayaç hâlâ pozitifse oyuncuyu
+        // yerden kes (is_grounded = false) ki aşağıdaki yerçekimi devreye girsin.
+        // =========================================================================
+        if player.roll.is_some() {
+            player.drop_through_timer = 0.0; // yuvarlanırken platformdan inilmez
+        }
+        if player.drop_through_timer > 0.0 {
+            player.drop_through_timer -= dt;
+            if (player.drop_through_timer ) > 0.0{
+                player.is_grounded = false;
+            }
+        }
+        if player.jump_buffer > 0.0 {
+            player.jump_buffer -=dt;
+        }
+        // Yuvarlanırken zıplama başlamaz; istek bekler, süresi dolmadan ayağa kalkılırsa çalışır.
+        if player.is_grounded && player.jump_buffer > 0.0 && player.roll.is_none() {
+            player.velocity.y = player.jump_power;
+            player.is_grounded = false;
+            player.jump_buffer = 0.0;
+        }
+        if !player.is_grounded{
+            player.velocity.y -= gravity * dt;
+        }
+    }
+}
+
+pub fn player_physics_sweep(
+    time: Res<Time<Fixed>>,
+    mut query: Query<(&mut Transform, &mut Player)>,
+    wall_query: Query<(&GlobalTransform, &crate::colliders::Wall), Without<Player>>,
+    platform_query: Query<(&GlobalTransform, &crate::colliders::Platform), Without<Player>>,
+    mut local_printed: Local<bool>,
+) {
+// =========================================================================
+// 🎯 [GÖREV: Tek Koordinat Uzayı (Single Source of Truth) - MUSTAFA'NIN SAHASI]
+// Girdi: Query<(&mut Transform, &mut Player)> + duvar/platform sorguları
+// Kural:
+// 1. Oyuncu artık #[worldly]: lokal Transform'u = dünya konumu. Oyuncunun
+//    konumunu GlobalTransform'dan OKUMA (PostUpdate'e kadar bayattır).
+//    Konumu `transform.translation.truncate()` ile oku.
+// 2. Sonucu delta olarak EKLEME; çözülmüş konumu Transform'a MUTLAK olarak yaz.
+// 3. Oyuncu sorgusundan &GlobalTransform'u tamamen çıkar.
+//    (Duvar/platform tarafı GlobalTransform okumaya devam eder: onlar statik.)
+// Doğrulama: cargo test physics_
+// =========================================================================
+    let get_walls = || {
+        wall_query
+            .iter()
+            .map(|(global_transform, _)| {
+                let tile_x = global_transform.translation().x;
+                let tile_y = global_transform.translation().y;
+                Rect::from_center_size(Vec2::new(tile_x, tile_y), Vec2::new(16.0, 16.0))
+            })
+    };
+    
+    let get_platforms = || platform_query.iter().map(|(global_transform, _)| {
+        let tile_x = global_transform.translation().x;
+        let tile_y = global_transform.translation().y;
+        Rect::from_center_size(Vec2::new(tile_x, tile_y), Vec2::new(16.0, 16.0))
+    });
+
+        let dt = time.delta_secs();
+    for (mut transform, mut player) in &mut query {
+        if player.ledge_climb.is_some() {
+            continue; // tırmanırken konumu player_ledge_climb yönetir
+        }
+        let half_size = player.half_size;
+        let pos_global = transform.translation.truncate();
+        // =========================================================================
+        // 🎯 [GÖREV: Platformdan İnme / Platform Filtresi - MUSTAFA'NIN SAHASI]
+        // Girdi: player.drop_through_timer, get_platforms
+        // Kural: Sayaç pozitifken bu oyuncu için hiçbir platform görünmemeli.
+        // Hem aşağıdaki sweep_aabb çağrısı hem de en alttaki platform zemin
+        // kontrolü (for p in get_platforms()) filtrelenmiş kaynağı kullanmalı.
+        // Duvarlara (get_walls) dokunma.
+        // =========================================================================
+        let dropping = player.drop_through_timer > 0.0;
+        let get_active_platforms = || get_platforms().filter(move |_| !dropping);
+        let (new_pos_global, new_vel, mut is_grounded) = sweep_aabb(
+            pos_global, player.velocity, half_size, dt, &get_walls, &get_active_platforms
+        );
+
+        let (new_pos_global, pushed_up) = resolve_overlaps(new_pos_global, half_size, get_walls());
+        if pushed_up {
+            is_grounded = true;
+        }
+        
+        if !is_grounded && new_vel.y == 0.0 {
+            let p_rect = Rect::from_center_half_size(new_pos_global, half_size);
+            for w in get_walls() {
+                if (p_rect.min.y - w.max.y).abs() < 0.1 && p_rect.max.x > w.min.x && p_rect.min.x < w.max.x {
+                    is_grounded = true;
+                    break;
+                }
+            }
+            if !is_grounded {
+                for p in get_active_platforms() {
+                    if (p_rect.min.y - p.max.y).abs() < 0.1 && p_rect.max.x > p.min.x && p_rect.min.x < p.max.x {
+                        is_grounded = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        player.is_grounded = is_grounded;
+        player.velocity = new_vel;
+
+        // Fark (delta) bul ve lokal transform'a ekle
+        transform.translation.x = new_pos_global.x;
+        transform.translation.y = new_pos_global.y;
+
+        if !*local_printed {
+            println!("Player Global at: {:?} (Grounded: {}), Wall Count: {}, Platform Count: {}", new_pos_global, is_grounded, wall_query.iter().count(), platform_query.iter().count());
+            *local_printed = true;
+        }
+    }
+}
+
+pub fn player_ledge_climb(
+    time: Res<Time<Fixed>>,
+    mut query: Query<(&mut Transform, &mut Player)>,
+    wall_query: Query<&GlobalTransform, (With<crate::colliders::Wall>, Without<Player>)>,
+    platform_query: Query<&GlobalTransform, (With<crate::colliders::Platform>, Without<Player>)>,
+) {
+    let tile_rect = |gt: &GlobalTransform| {
+        Rect::from_center_size(gt.translation().truncate(), Vec2::splat(TILE))
+    };
+    // Engel: duvarlar. Tutunulabilen: duvarlar + platformlar.
+    let walls: Vec<Rect> = wall_query.iter().map(tile_rect).collect();
+    let blocking = walls.clone();
+    let mut grabbable = walls;
+    grabbable.extend(platform_query.iter().map(tile_rect));
+
+    let dt = time.delta_secs();
+    for (mut transform, mut player) in &mut query {
+        // =========================================================================
+        // 🎯 [GÖREV: Kenara Tutunma / Durum Makinesi - MUSTAFA'NIN SAHASI]
+        // Girdi: transform, player, dt, grabbable, blocking
+        // Kural:
+        // A. Kilit sayacı: ledge_lockout pozitifse dt kadar azalt.
+        // B. Tırmanıyorsa (ledge_climb Some): elapsed'i dt kadar ilerlet, hızı sıfırla.
+        //    - Bittiyse (is_finished): konumu `to` yap, is_grounded = true, ledge_climb None kalsın.
+        //    - Bitmediyse: konumu climb.position() yap, ledge_climb'i geri yaz.
+        //    Sonra bu oyuncu için döngünün kalanını atla.
+        // C. Tırmanmıyorsa şu durumlarda hiçbir şey yapma: yerdeyse, yükseliyorsa
+        //    (velocity.y > 0), yön tuşu basılı değilse (move_dir == 0), kilit sürüyorsa.
+        // D. Aksi hâlde find_ledge_target'ı move_dir yönüyle çağır. Hedef varsa
+        //    ledge_climb'i başlat (from = şimdiki konum, to = hedef, elapsed = 0) ve hızı sıfırla.
+        // =========================================================================
+        if player.ledge_lockout > 0.0 {
+            player.ledge_lockout -= dt;
+        }
+        if let Some(mut climb) = player.ledge_climb.take() {
+                climb.elapsed += dt;
+                player.velocity = Vec2::ZERO;
+                if climb.is_finished() {
+                    transform.translation.x = climb.to.x;
+                    transform.translation.y = climb.to.y;
+                    player.is_grounded = true;
+                } else {
+                    let p = climb.position();
+                    transform.translation.x = p.x;
+                    transform.translation.y = p.y;
+                    player.ledge_climb = Some(climb);
+                }
+                continue;
+            }
+        if player.roll.is_some() {
+            continue; // yuvarlanırken yeni tutunma başlamaz
+        }
+        if player.velocity.y > 0.0 || player.move_dir == 0.0 || player.ledge_lockout > 0.0 || player.is_grounded{
+            continue;
+        }
+        let pos = transform.translation.truncate();
+        if let Some(target) = find_ledge_target(pos,player.half_size,player.move_dir,&grabbable,&blocking){
+            player.ledge_climb = Some(LedgeClimb{from: pos , to: target , elapsed: 0.0});
+        }
+    }
+}
+
+pub fn player_roll(
+    time: Res<Time<Fixed>>,
+    mut query: Query<(&mut Transform, &mut Player)>,
+    wall_query: Query<&GlobalTransform, (With<crate::colliders::Wall>, Without<Player>)>,
+) {
+    // Engel: duvarlar. Platformlar tek yönlüdür, ayağa kalkmayı engellemez.
+    let blocking: Vec<Rect> = wall_query
+        .iter()
+        .map(|gt| Rect::from_center_size(gt.translation().truncate(), Vec2::splat(TILE)))
+        .collect();
+
+    let dt = time.delta_secs();
+    for (mut transform, mut player) in &mut query {
+        // =========================================================================
+        // 🎯 [GÖREV: Yuvarlanma / Durum Makinesi - MUSTAFA'NIN SAHASI]
+        // Girdi: transform, player, dt, blocking
+        // Kural:
+        // A. Sayaçlar: roll_cooldown pozitifse dt kadar azalt. roll_buffer pozitifse dt kadar azalt.
+        // B. Yuvarlanıyorsa: roll'u player.roll.take() ile al (player.roll artık None),
+        //    elapsed'i dt kadar ilerlet. Süre doldu mu? (elapsed >= ROLL_TIME)
+        //    Ayağa kalkılacak yer: süre dolduysa stand_up_position'ı şimdiki konum, şimdiki
+        //    half_size ve roll.stand_half_size ile çağır; dolmadıysa None.
+        //    - Yer varsa (Some) ayağa kalk: transform.translation.y = dönen y,
+        //      half_size = roll.stand_half_size, roll_cooldown = ROLL_COOLDOWN.
+        //      roll'u geri yazma: player.roll None kalsın.
+        //    - Yer yoksa (None) yuvarlanmaya devam: süre dolduysa ve yön tuşu basılıysa
+        //      (move_dir != 0) roll.dir = move_dir. (Alçak tavanda uzayan roll yönlendirilir
+        //      ki çıkmaz tünelden geri dönülebilsin; süre dolmadan yön kilitlidir.)
+        //      Sonra velocity.x = roll.dir * ROLL_SPEED yaz (player_input her adım
+        //      velocity.x'i ezer: her adım yazılmalı) ve roll'u player.roll'a geri yaz.
+        //    Her iki durumda da bu oyuncu için döngünün kalanını atla (continue).
+        // C. Yuvarlanmıyorsa şu durumlarda hiçbir şey yapma: yerde değilse, kenara
+        //    tırmanıyorsa, roll_cooldown sürüyorsa, bekleyen istek yoksa (roll_buffer <= 0).
+        // D. Aksi hâlde başlat: yön = move_dir (0 ise facing). roll = Some(Roll { yön,
+        //    elapsed 0, stand_half_size = şimdiki half_size }). half_size = ROLL_HALF_SIZE.
+        //    Ayaklar yerinde kalsın diye merkezi yükseklik farkı kadar
+        //    (eski half_size.y - ROLL_HALF_SIZE.y) AŞAĞI indir. roll_buffer = 0.
+        //    velocity.x = yön * ROLL_SPEED. x konumuna dokunma: oyuncuyu player_physics_sweep taşır.
+        // =========================================================================
+        todo!("Görevi tamamla ve cargo test roll ile doğrula!");
+    }
+}
+
+// Debug çizimi fizikten ayrı: Gizmos kare başına çizilir, FixedUpdate'e ait değildir.
+fn draw_player_debug(
+    mut gizmos: Gizmos,
+    query: Query<(&GlobalTransform, &Player)>,
+) {
+    for (global_transform, player) in &query {
+        gizmos.rect_2d(
+            bevy::math::Isometry2d::from_translation(global_transform.translation().truncate()),
+            player.half_size * 2.0,
+            Color::WHITE,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::colliders::Wall;
+
+    const FIXED_DT: f32 = 1.0 / 64.0;
+
+    // TransformPlugin YOK: GlobalTransform hiç yayılmaz. Bu, aynı karede birden
+    // fazla FixedUpdate adımı koşmasını (GlobalTransform bayat) birebir taklit eder.
+    fn physics_app() -> App {
+        let mut app = App::new();
+        let mut time = Time::<Fixed>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(FIXED_DT));
+        app.insert_resource(time);
+        app.add_systems(Update, player_physics_sweep);
+        app
+    }
+
+    fn spawn_wall(app: &mut App, x: f32, y: f32) {
+        app.world_mut().spawn((
+            Wall,
+            Transform::from_xyz(x, y, 0.0),
+            GlobalTransform::from_xyz(x, y, 0.0),
+        ));
+    }
+
+    // Zemin karolarının merkezi y = 0, üst kenarı y = 8.
+    const FLOOR_TOP: f32 = 8.0;
+    // Kabul bandı: ayaklar en az 3 tile'a çıkar, kafa 7 tile'lık tavanın altında kalır.
+    const JUMP_APEX_MIN: f32 = 3.0 * TILE;
+    const JUMP_APEX_MAX: f32 = 7.0 * TILE - 2.0 * PLAYER_HALF_SIZE.y;
+
+    struct JumpTrace {
+        apex: f32,         // ayakların zeminden en yüksek noktası (px)
+        time_to_apex: f32, // sn
+        air_time: f32,     // sn
+    }
+
+    // Yerçekimi + fizik gerçek sırasıyla, boş dünya.
+    fn chain_app() -> App {
+        let mut app = App::new();
+        let mut time = Time::<Fixed>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(FIXED_DT));
+        app.insert_resource(time);
+        app.add_systems(Update, (player_gravity_and_jump, player_physics_sweep).chain());
+        app
+    }
+
+    fn spawn_platform(app: &mut App, x: f32, y: f32) {
+        app.world_mut().spawn((
+            crate::colliders::Platform,
+            Transform::from_xyz(x, y, 0.0),
+            GlobalTransform::from_xyz(x, y, 0.0),
+        ));
+    }
+
+    // 9 tile genişliğinde düz zemin.
+    fn jump_app() -> App {
+        let mut app = chain_app();
+        for i in -4..=4 {
+            spawn_wall(&mut app, i as f32 * TILE, 0.0);
+        }
+        app
+    }
+
+    // Zeminde duran oyuncuya tam zıplama yaptırır, yere inene kadar izler.
+    fn simulate_full_jump(app: &mut App) -> JumpTrace {
+        let half_size = Player::default().half_size;
+        let player = app.world_mut().spawn((
+            Player { is_grounded: true, jump_buffer: 0.15, ..default() },
+            Transform::from_xyz(0.0, FLOOR_TOP + half_size.y, 0.0),
+            GlobalTransform::default(),
+        )).id();
+
+        let mut apex = 0.0;
+        let mut apex_step = 0;
+        for step in 1..=600 {
+            app.update();
+            let y = app.world().get::<Transform>(player).unwrap().translation.y;
+            let feet = y - half_size.y - FLOOR_TOP;
+            if feet > apex {
+                apex = feet;
+                apex_step = step;
+            }
+            if app.world().get::<Player>(player).unwrap().is_grounded {
+                return JumpTrace {
+                    apex,
+                    time_to_apex: apex_step as f32 * FIXED_DT,
+                    air_time: step as f32 * FIXED_DT,
+                };
+            }
+        }
+        panic!("Oyuncu 600 adımda yere inmedi");
+    }
+
+    #[test]
+    fn test_jump_formulas_match_design_height_and_time() {
+        for (height, time_to_apex) in [(48.0, 0.27), (96.0, 0.4), (32.0, 0.2)] {
+            let v = jump_velocity(height, time_to_apex);
+            let g = jump_gravity(height, time_to_apex);
+
+            assert!(v > 0.0 && g > 0.0, "Hız ve yerçekimi pozitif olmalı: v = {}, g = {}", v, g);
+            assert!(
+                (v * v / (2.0 * g) - height).abs() < 1e-3,
+                "v²/2g = {} olmalı, çıkan {}", height, v * v / (2.0 * g)
+            );
+            assert!(
+                (v / g - time_to_apex).abs() < 1e-4,
+                "v/g = {} olmalı, çıkan {}", time_to_apex, v / g
+            );
+        }
+    }
+
+    #[test]
+    fn test_jump_full_jump_reaches_three_tiles() {
+        let mut app = jump_app();
+        let trace = simulate_full_jump(&mut app);
+
+        assert!(
+            trace.apex >= JUMP_APEX_MIN && trace.apex < JUMP_APEX_MAX,
+            "Ayak tepe noktası [{}, {}) px bandında olmalı, çıkan {} px ({} tile)",
+            JUMP_APEX_MIN, JUMP_APEX_MAX, trace.apex, trace.apex / TILE
+        );
+    }
+
+    #[test]
+    fn test_jump_does_not_touch_ceiling_of_seven_tile_corridor() {
+        let mut open = jump_app();
+        let open_apex = simulate_full_jump(&mut open).apex;
+
+        // Tavanın alt kenarı zeminin 7 tile üstünde.
+        let mut corridor = jump_app();
+        for i in -4..=4 {
+            spawn_wall(&mut corridor, i as f32 * TILE, FLOOR_TOP + 7.0 * TILE + TILE / 2.0);
+        }
+        let corridor_apex = simulate_full_jump(&mut corridor).apex;
+
+        assert_eq!(
+            corridor_apex, open_apex,
+            "7 tile'lık koridorda zıplama tavana çarpıp kısaldı"
+        );
+        assert!(
+            corridor_apex >= JUMP_APEX_MIN,
+            "Koridorda tepe noktası çok alçak: {} px", corridor_apex
+        );
+    }
+
+    // Echo'ya bildirilecek ölçümler: cargo test jump_measurements -- --nocapture
+    #[test]
+    fn test_jump_measurements_report() {
+        let mut app = jump_app();
+        let trace = simulate_full_jump(&mut app);
+        let distance = Player::default().speed * trace.air_time;
+
+        println!(
+            "ÖLÇÜM | tepe: {:.2} px ({:.2} tile) | tepeye çıkış: {:.3} sn | havada: {:.3} sn | yatay yol: {:.1} px ({:.2} tile)",
+            trace.apex, trace.apex / TILE, trace.time_to_apex, trace.air_time, distance, distance / TILE
+        );
+    }
+
+    // Koşarak son anda zıplayan oyuncunun aşabildiği en geniş boşluk (px).
+    fn max_jumpable_gap() -> f32 {
+        let half_size = Player::default().half_size;
+        let speed = Player::default().speed;
+        let edge = TILE / 2.0; // yakın zeminin sağ kenarı
+        let mut best = 0.0;
+
+        for gap_px in 1..=200 {
+            let gap = gap_px as f32;
+            let mut app = chain_app();
+            for i in -6..=0 {
+                spawn_wall(&mut app, i as f32 * TILE, 0.0);
+            }
+            for i in 0..8 {
+                spawn_wall(&mut app, edge + gap + TILE / 2.0 + i as f32 * TILE, 0.0);
+            }
+            let player = app.world_mut().spawn((
+                Player { is_grounded: true, velocity: Vec2::new(speed, 0.0), ..default() },
+                Transform::from_xyz(-40.0, FLOOR_TOP + half_size.y, 0.0),
+                GlobalTransform::default(),
+            )).id();
+
+            let mut jumped = false;
+            for _ in 0..400 {
+                let x = app.world().get::<Transform>(player).unwrap().translation.x;
+                let mut state = app.world_mut().get_mut::<Player>(player).unwrap();
+                state.velocity.x = speed;
+                // Bir sonraki adımda ayak zeminden çıkacaksa: son zıplama fırsatı.
+                if !jumped && x - half_size.x + speed * FIXED_DT >= edge {
+                    state.jump_buffer = 0.15;
+                    jumped = true;
+                }
+                app.update();
+
+                let pos = app.world().get::<Transform>(player).unwrap().translation;
+                let grounded = app.world().get::<Player>(player).unwrap().is_grounded;
+                if pos.y - half_size.y < FLOOR_TOP - 1.0 {
+                    break; // boşluğa düştü
+                }
+                if jumped && grounded && pos.x + half_size.x > edge + gap {
+                    best = gap;
+                    break;
+                }
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn test_jump_gap_measurement_report() {
+        let gap = max_jumpable_gap();
+        println!("ÖLÇÜM | atlanabilen en geniş boşluk: {:.0} px ({:.2} tile)", gap, gap / TILE);
+        assert!(gap >= TILE, "Oyuncu 1 tile'lık boşluğu bile atlayamıyor: {} px", gap);
+    }
+
+    // Platform sırası: merkez y = 160, üst kenar y = 168. Altında duvar zemin (üst kenar y = 8).
+    const PLATFORM_Y: f32 = 160.0;
+    const PLATFORM_TOP: f32 = PLATFORM_Y + TILE / 2.0;
+
+    fn drop_app() -> App {
+        let mut app = jump_app();
+        for i in -2..=2 {
+            spawn_platform(&mut app, i as f32 * TILE, PLATFORM_Y);
+        }
+        app
+    }
+
+    // Oyuncuyu ayakları `feet_y` hizasında, yerde ve verilen inme sayacıyla doğurur,
+    // `steps` adım koşturur ve son (y, Player durumu) ikilisini döndürür.
+    fn run_standing_player(app: &mut App, feet_y: f32, drop_through_timer: f32, steps: usize) -> (f32, bool, f32) {
+        let half_size = Player::default().half_size;
+        let player = app.world_mut().spawn((
+            Player { is_grounded: true, drop_through_timer, ..default() },
+            Transform::from_xyz(0.0, feet_y + half_size.y, 0.0),
+            GlobalTransform::default(),
+        )).id();
+        for _ in 0..steps {
+            app.update();
+        }
+        let y = app.world().get::<Transform>(player).unwrap().translation.y;
+        let state = app.world().get::<Player>(player).unwrap();
+        (y - half_size.y, state.is_grounded, state.drop_through_timer)
+    }
+
+    #[test]
+    fn test_drop_platform_holds_player_without_drop_request() {
+        let mut app = drop_app();
+        let (feet, grounded, _) = run_standing_player(&mut app, PLATFORM_TOP, 0.0, 60);
+
+        assert!(grounded, "İstek yokken oyuncu platformda kalmalı");
+        assert!((feet - PLATFORM_TOP).abs() < 0.1, "Oyuncu platformdan kaydı, ayak y = {}", feet);
+    }
+
+    #[test]
+    fn test_drop_request_falls_through_platform_to_floor() {
+        let mut app = drop_app();
+        let (feet, grounded, _) = run_standing_player(&mut app, PLATFORM_TOP, DROP_THROUGH_TIME, 200);
+
+        assert!(grounded, "Oyuncu alttaki zemine inmiş olmalı");
+        assert!((feet - FLOOR_TOP).abs() < 0.1, "Oyuncu zemine inmeliydi (y ~ {}), ayak y = {}", FLOOR_TOP, feet);
+    }
+
+    #[test]
+    fn test_drop_request_lands_on_lower_platform() {
+        let mut app = drop_app();
+        // 5 tile aşağıda ikinci platform sırası: üst kenar y = 88.
+        let lower_top = PLATFORM_TOP - 5.0 * TILE;
+        for i in -2..=2 {
+            spawn_platform(&mut app, i as f32 * TILE, PLATFORM_Y - 5.0 * TILE);
+        }
+        let (feet, grounded, _) = run_standing_player(&mut app, PLATFORM_TOP, DROP_THROUGH_TIME, 200);
+
+        assert!(grounded, "Oyuncu alttaki platforma inmiş olmalı");
+        assert!((feet - lower_top).abs() < 0.1, "Sayaç bitince alttaki platform tutmalı (y ~ {}), ayak y = {}", lower_top, feet);
+    }
+
+    #[test]
+    fn test_drop_request_does_not_pass_through_wall_floor() {
+        let mut app = jump_app();
+        let (feet, grounded, _) = run_standing_player(&mut app, FLOOR_TOP, DROP_THROUGH_TIME, 60);
+
+        assert!(grounded, "Duvar zeminde oyuncu yerde kalmalı");
+        assert!((feet - FLOOR_TOP).abs() < 0.1, "Oyuncu duvar zeminden geçmemeli, ayak y = {}", feet);
+    }
+
+    #[test]
+    fn test_drop_timer_expires() {
+        let mut app = jump_app();
+        let (_, _, timer) = run_standing_player(&mut app, FLOOR_TOP, DROP_THROUGH_TIME, 60);
+
+        assert!(timer <= 0.0, "Sayaç {} sn sonra bitmiş olmalı, kalan {}", DROP_THROUGH_TIME, timer);
+    }
+
+    fn input_app(keys: &[KeyCode]) -> (App, Entity) {
+        let mut app = App::new();
+        let mut keyboard = ButtonInput::<KeyCode>::default();
+        for key in keys {
+            keyboard.press(*key);
+        }
+        app.insert_resource(keyboard);
+        app.add_systems(Update, player_input);
+        let player = app.world_mut().spawn((Player::default(), Transform::default())).id();
+        (app, player)
+    }
+
+    #[test]
+    fn test_drop_input_down_plus_jump_requests_drop_instead_of_jump() {
+        for down in [KeyCode::KeyS, KeyCode::ArrowDown] {
+            let (mut app, player) = input_app(&[down, KeyCode::Space]);
+            app.update();
+
+            let state = app.world().get::<Player>(player).unwrap();
+            assert_eq!(state.drop_through_timer, DROP_THROUGH_TIME, "{:?} + Space inme isteği yazmalı", down);
+            assert_eq!(state.jump_buffer, 0.0, "{:?} + Space zıplatmamalı", down);
+        }
+    }
+
+    #[test]
+    fn test_drop_input_jump_alone_still_buffers_jump() {
+        let (mut app, player) = input_app(&[KeyCode::Space]);
+        app.update();
+
+        let state = app.world().get::<Player>(player).unwrap();
+        assert_eq!(state.jump_buffer, 0.15, "Tek başına Space zıplama isteği yazmalı");
+        assert_eq!(state.drop_through_timer, 0.0, "Tek başına Space inme isteği yazmamalı");
+    }
+
+    // ---------------------------------------------------------------- Kenara tutunma
+
+    const H: Vec2 = PLAYER_HALF_SIZE;
+    // Tek karo: x 40..56, y 40..56. Oyuncu solunda, ön yüzü karoya 0.01 px.
+    const LEDGE_TILE: Rect = Rect { min: Vec2::new(40.0, 40.0), max: Vec2::new(56.0, 56.0) };
+
+    // Ayakları karonun üstünden `rise` px aşağıda, karonun solunda duran oyuncunun merkezi.
+    fn pos_left_of_tile(rise: f32) -> Vec2 {
+        Vec2::new(LEDGE_TILE.min.x - H.x - 0.01, LEDGE_TILE.max.y - rise + H.y)
+    }
+
+    #[test]
+    fn test_ledge_target_wall_corner_within_reach() {
+        let tiles = [LEDGE_TILE];
+        let target = find_ledge_target(pos_left_of_tile(20.0), H, 1.0, &tiles, &tiles)
+            .expect("Göğüs hizasındaki köşe yakalanmalı");
+
+        assert!((target.x - (LEDGE_TILE.min.x + H.x)).abs() < 1e-3, "Hedef x kenarın hemen içi olmalı, çıkan {}", target.x);
+        assert!((target.y - (LEDGE_TILE.max.y + H.y)).abs() < 1e-3, "Hedefte ayaklar karonun üstünde olmalı, çıkan {}", target.y);
+    }
+
+    #[test]
+    fn test_ledge_target_mirrors_when_facing_left() {
+        let tiles = [LEDGE_TILE];
+        let pos = Vec2::new(LEDGE_TILE.max.x + H.x + 0.01, LEDGE_TILE.max.y - 20.0 + H.y);
+        let target = find_ledge_target(pos, H, -1.0, &tiles, &tiles).expect("Sola bakarken de yakalanmalı");
+
+        assert!((target.x - (LEDGE_TILE.max.x - H.x)).abs() < 1e-3, "Hedef x sağ kenarın hemen içi olmalı, çıkan {}", target.x);
+    }
+
+    #[test]
+    fn test_ledge_target_none_when_out_of_vertical_window() {
+        let tiles = [LEDGE_TILE];
+
+        assert!(find_ledge_target(pos_left_of_tile(LEDGE_MAX_RISE - 1.0), H, 1.0, &tiles, &tiles).is_some(), "3 tile'ın hemen altı yakalanmalı");
+        assert!(find_ledge_target(pos_left_of_tile(LEDGE_MAX_RISE + 1.0), H, 1.0, &tiles, &tiles).is_none(), "3 tile'dan yüksek kenar yakalanmamalı");
+        assert!(find_ledge_target(pos_left_of_tile(-1.0), H, 1.0, &tiles, &tiles).is_none(), "Ayakların altındaki kenar yakalanmamalı");
+    }
+
+    #[test]
+    fn test_ledge_target_none_when_out_of_horizontal_reach() {
+        let tiles = [LEDGE_TILE];
+        let far = pos_left_of_tile(20.0) - Vec2::new(LEDGE_GRAB_REACH + 3.0, 0.0);
+
+        assert!(find_ledge_target(far, H, 1.0, &tiles, &tiles).is_none(), "Uzaktaki kenar yakalanmamalı");
+        assert!(find_ledge_target(pos_left_of_tile(20.0), H, -1.0, &tiles, &tiles).is_none(), "Arkadaki kenar yakalanmamalı");
+        assert!(find_ledge_target(pos_left_of_tile(20.0), H, 0.0, &tiles, &tiles).is_none(), "Yön yokken yakalanmamalı");
+    }
+
+    #[test]
+    fn test_ledge_target_none_without_standing_room() {
+        let above = |tiles_up: f32| Rect::from_center_size(
+            LEDGE_TILE.center() + Vec2::new(0.0, tiles_up * TILE), Vec2::splat(TILE),
+        );
+        // Karonun hemen üstü dolu: bu bir köşe değil, duvarın ortası.
+        let wall_middle = [LEDGE_TILE, above(1.0)];
+        assert!(find_ledge_target(pos_left_of_tile(20.0), H, 1.0, &[LEDGE_TILE], &wall_middle).is_none(), "Üstü dolu karo yakalanmamalı");
+
+        // Üstte 3 tile boşluk: 3.8 tile'lık oyuncu sığmaz. 4 tile boşluk: sığar.
+        let low_ceiling = [LEDGE_TILE, above(4.0)];
+        let high_ceiling = [LEDGE_TILE, above(5.0)];
+        assert!(find_ledge_target(pos_left_of_tile(20.0), H, 1.0, &[LEDGE_TILE], &low_ceiling).is_none(), "3 tile boşluğa tutunulmamalı");
+        assert!(find_ledge_target(pos_left_of_tile(20.0), H, 1.0, &[LEDGE_TILE], &high_ceiling).is_some(), "4 tile boşluğa tutunulmalı");
+    }
+
+    #[test]
+    fn test_ledge_target_none_when_path_above_player_is_blocked() {
+        // Oyuncunun kendi sütununda, tırmanırken geçeceği yükseklikte bir engel.
+        let pos = pos_left_of_tile(20.0);
+        let overhang = Rect::from_center_size(Vec2::new(pos.x, LEDGE_TILE.max.y + 2.0 * TILE), Vec2::splat(TILE));
+
+        assert!(find_ledge_target(pos, H, 1.0, &[LEDGE_TILE], &[LEDGE_TILE, overhang]).is_none(), "Yukarı çıkış yolu kapalıyken tutunulmamalı");
+    }
+
+    #[test]
+    fn test_ledge_target_none_when_left_ledge_is_out_of_reach() {
+        // Sola bakarken, sağ kenarı oyuncunun sol yüzünden 5 px uzakta olan karo.
+        let tiles = [LEDGE_TILE];
+        let pos = Vec2::new(LEDGE_TILE.max.x + H.x + 5.0, LEDGE_TILE.max.y - 20.0 + H.y);
+
+        assert!(find_ledge_target(pos, H, -1.0, &tiles, &tiles).is_none(), "Soldaki uzak kenar yakalanmamalı");
+    }
+
+    #[test]
+    fn test_ledge_target_none_when_path_is_blocked_near_head_height() {
+        // Engel, tırmanış bittiğinde kafanın olacağı yükseklikte (karonun üstünden 3-4 tile yukarıda).
+        let pos = pos_left_of_tile(20.0);
+        let overhang = Rect::from_center_size(Vec2::new(pos.x, LEDGE_TILE.max.y + 3.5 * TILE), Vec2::splat(TILE));
+
+        assert!(find_ledge_target(pos, H, 1.0, &[LEDGE_TILE], &[LEDGE_TILE, overhang]).is_none(), "Kafa hizasındaki engel yolu kapatmalı");
+    }
+
+    #[test]
+    fn test_ledge_target_ignores_floor_below_the_ledge_top() {
+        // Oyuncunun hemen altındaki zemin, yukarı çıkış yolunu kapatmaz.
+        let pos = pos_left_of_tile(10.0);
+        let feet = pos.y - H.y;
+        let floor = Rect::from_center_size(Vec2::new(pos.x, feet - 2.0 - TILE / 2.0), Vec2::splat(TILE));
+
+        assert!(find_ledge_target(pos, H, 1.0, &[LEDGE_TILE], &[LEDGE_TILE, floor]).is_some(), "Ayakların altındaki zemin tutunmayı engellememeli");
+    }
+
+    #[test]
+    fn test_ledge_target_uses_the_given_half_size() {
+        // Küçük kutu (8x8 yarı boyut), ayakları karonun üstünden 30 px aşağıda.
+        let small = Vec2::splat(8.0);
+        let pos = Vec2::new(LEDGE_TILE.min.x - small.x - 0.01, LEDGE_TILE.max.y - 30.0 + small.y);
+        let target = find_ledge_target(pos, small, 1.0, &[LEDGE_TILE], &[LEDGE_TILE])
+            .expect("Verilen kutu boyutuna göre kenar erişimde");
+
+        assert!((target.y - (LEDGE_TILE.max.y + small.y)).abs() < 1e-3, "Hedef verilen kutu boyutuna göre hesaplanmalı, çıkan y = {}", target.y);
+    }
+
+    #[test]
+    fn test_ledge_target_prefers_lowest_candidate() {
+        // Aynı sütunda iki platform karosu: ikisi de geçerli, alçak olan seçilmeli.
+        let low = LEDGE_TILE;
+        let high = Rect::from_center_size(LEDGE_TILE.center() + Vec2::new(0.0, TILE), Vec2::splat(TILE));
+        let pos = pos_left_of_tile(10.0);
+
+        for grabbable in [[low, high], [high, low]] {
+            let target = find_ledge_target(pos, H, 1.0, &grabbable, &[]).expect("Platform kenarı yakalanmalı");
+            assert!((target.y - (low.max.y + H.y)).abs() < 1e-3, "Alçak kenar seçilmeli, çıkan y = {}", target.y);
+        }
+    }
+
+    // Blokların sol kenarı x = 40. Zemin üstü y = 8.
+    const BLOCK_LEFT: f32 = 40.0;
+
+    fn ledge_app() -> App {
+        let mut app = App::new();
+        let mut time = Time::<Fixed>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(FIXED_DT));
+        app.insert_resource(time);
+        app.add_systems(Update, (player_gravity_and_jump, player_physics_sweep, player_ledge_climb).chain());
+        for i in -8..=12 {
+            spawn_wall(&mut app, i as f32 * TILE, 0.0);
+        }
+        app
+    }
+
+    // Zeminin üstünde, 4 tile genişliğinde, `height` tile yüksekliğinde karo bloğu.
+    fn spawn_block(app: &mut App, height: i32, spawn_tile: fn(&mut App, f32, f32)) {
+        for col in 0..4 {
+            for row in 1..=height {
+                spawn_tile(app, BLOCK_LEFT + TILE / 2.0 + col as f32 * TILE, row as f32 * TILE);
+            }
+        }
+    }
+
+    struct LedgeOutcome {
+        feet: f32,       // son ayak yüksekliği (zeminden, px)
+        x: f32,          // son merkez x
+        grounded: bool,
+        climbed: bool,   // herhangi bir adımda tırmanış başladı mı
+        climb_time: f32, // tırmanışta geçen süre (sn)
+    }
+
+    // Oyuncu `start_x`'te yerden zıplar ve `move_dir` yönüne basılı tutar.
+    // `interrupt_after`: tırmanış başladıktan kaç adım sonra hasar taklidi yapılacağı.
+    fn attempt_ledge(app: &mut App, start_x: f32, move_dir: f32, interrupt_after: Option<usize>) -> LedgeOutcome {
+        let speed = Player::default().speed;
+        let player = app.world_mut().spawn((
+            Player { is_grounded: true, jump_buffer: 0.15, ..default() },
+            Transform::from_xyz(start_x, FLOOR_TOP + H.y, 0.0),
+            GlobalTransform::default(),
+        )).id();
+
+        let mut climb_steps = 0;
+        let mut was_airborne = false;
+        let mut landed = false;
+        for _ in 0..300 {
+            {
+                // player_input'un yaptığını taklit et; bir yere inince tuşu bırak.
+                let dir = if landed { 0.0 } else { move_dir };
+                let mut state = app.world_mut().get_mut::<Player>(player).unwrap();
+                state.move_dir = dir;
+                state.velocity.x = dir * speed;
+            }
+            app.update();
+            let mut state = app.world_mut().get_mut::<Player>(player).unwrap();
+            was_airborne |= !state.is_grounded;
+            landed |= was_airborne && state.is_grounded && state.ledge_climb.is_none();
+            if state.ledge_climb.is_some() {
+                climb_steps += 1;
+                if interrupt_after == Some(climb_steps) {
+                    state.interrupt_ledge_climb();
+                }
+            }
+        }
+
+        let pos = app.world().get::<Transform>(player).unwrap().translation;
+        let state = app.world().get::<Player>(player).unwrap();
+        LedgeOutcome {
+            feet: pos.y - H.y - FLOOR_TOP,
+            x: pos.x,
+            grounded: state.is_grounded,
+            climbed: climb_steps > 0,
+            climb_time: climb_steps as f32 * FIXED_DT,
+        }
+    }
+
+    // Bloğun soluna yapışık başlangıç konumu.
+    const BESIDE_BLOCK: f32 = BLOCK_LEFT - PLAYER_HALF_SIZE.x - 1.0;
+
+    #[test]
+    fn test_ledge_six_tile_wall_is_climbed() {
+        let mut app = ledge_app();
+        spawn_block(&mut app, 6, spawn_wall);
+        let out = attempt_ledge(&mut app, BESIDE_BLOCK, 1.0, None);
+
+        assert!(out.climbed, "6 tile'lık kenara tutunulmalı");
+        assert!(out.grounded, "Tırmanış sonunda oyuncu ayakta olmalı");
+        assert!((out.feet - 6.0 * TILE).abs() < 0.1, "Oyuncu 6 tile'lık bloğun üstünde olmalı, ayak = {} px", out.feet);
+        assert!(out.x > BLOCK_LEFT, "Oyuncu bloğun üstüne geçmiş olmalı, x = {}", out.x);
+    }
+
+    #[test]
+    fn test_ledge_seven_tile_wall_is_not_climbed() {
+        let mut app = ledge_app();
+        spawn_block(&mut app, 7, spawn_wall);
+        let out = attempt_ledge(&mut app, BESIDE_BLOCK, 1.0, None);
+
+        assert!(!out.climbed, "7 tile'lık kenara tutunulmamalı");
+        assert!(out.feet.abs() < 0.1, "Oyuncu zemine geri inmeli, ayak = {} px", out.feet);
+    }
+
+    #[test]
+    fn test_ledge_three_tile_wall_needs_no_climb() {
+        let mut app = ledge_app();
+        spawn_block(&mut app, 3, spawn_wall);
+        let out = attempt_ledge(&mut app, BESIDE_BLOCK, 1.0, None);
+
+        assert!(!out.climbed, "Zıplamanın yettiği 3 tile'lık kenarda tırmanış başlamamalı");
+        assert!((out.feet - 3.0 * TILE).abs() < 0.1, "Oyuncu 3 tile'lık bloğa doğrudan basmalı, ayak = {} px", out.feet);
+    }
+
+    #[test]
+    fn test_ledge_platform_edge_is_climbed() {
+        let mut app = ledge_app();
+        // 5 tile yüksekte tek sıra platform. Oyuncu tepe noktasında kenara varacak kadar geriden başlar.
+        for col in 0..4 {
+            spawn_platform(&mut app, BLOCK_LEFT + TILE / 2.0 + col as f32 * TILE, 5.0 * TILE);
+        }
+        let out = attempt_ledge(&mut app, BESIDE_BLOCK - 24.0, 1.0, None);
+
+        assert!(out.climbed, "Platform kenarına tutunulmalı");
+        assert!((out.feet - 5.0 * TILE).abs() < 0.1, "Oyuncu platformun üstünde olmalı, ayak = {} px", out.feet);
+    }
+
+    #[test]
+    fn test_ledge_requires_direction_key_toward_wall() {
+        let mut app = ledge_app();
+        spawn_block(&mut app, 6, spawn_wall);
+        let out = attempt_ledge(&mut app, BESIDE_BLOCK, 0.0, None);
+
+        assert!(!out.climbed, "Yön tuşu basılı değilken tutunma olmamalı");
+        assert!(out.feet.abs() < 0.1, "Oyuncu zemine geri inmeli, ayak = {} px", out.feet);
+    }
+
+    #[test]
+    fn test_ledge_no_grab_without_room_on_top() {
+        let mut app = ledge_app();
+        spawn_block(&mut app, 5, spawn_wall);
+        // Bloğun üstünde yalnız 3 tile boşluk bırakan tavan.
+        for col in 0..4 {
+            spawn_wall(&mut app, BLOCK_LEFT + TILE / 2.0 + col as f32 * TILE, 9.0 * TILE);
+        }
+        let out = attempt_ledge(&mut app, BESIDE_BLOCK, 1.0, None);
+
+        assert!(!out.climbed, "Üstünde oyuncunun sığmadığı kenara tutunulmamalı");
+    }
+
+    #[test]
+    fn test_ledge_interrupt_drops_player_back_to_floor() {
+        let mut app = ledge_app();
+        spawn_block(&mut app, 6, spawn_wall);
+        // Tırmanışın 4. adımında hasar: oyuncu yön tuşuna basmaya devam etse de düşmeli.
+        let out = attempt_ledge(&mut app, BESIDE_BLOCK, 1.0, Some(4));
+
+        assert!(out.climbed, "Önce tutunma başlamış olmalı");
+        assert!(out.grounded, "Oyuncu yere inmiş olmalı");
+        assert!(out.feet.abs() < 0.1, "Kesilen tırmanıştan sonra oyuncu zemine düşmeli, ayak = {} px", out.feet);
+    }
+
+    // Echo'ya bildirilecek ölçüm: cargo test ledge_measurement -- --nocapture
+    #[test]
+    fn test_ledge_measurement_climb_time() {
+        let mut app = ledge_app();
+        spawn_block(&mut app, 6, spawn_wall);
+        let out = attempt_ledge(&mut app, BESIDE_BLOCK, 1.0, None);
+
+        println!("ÖLÇÜM | tutunup çıkma süresi: {:.3} sn", out.climb_time);
+        assert!(
+            (out.climb_time - LEDGE_CLIMB_TIME).abs() < 0.05,
+            "Tırmanış yaklaşık {} sn sürmeli, çıkan {} sn", LEDGE_CLIMB_TIME, out.climb_time
+        );
+    }
+
+    // ---------------------------------------------------------------- Yuvarlanma (roll)
+
+    const R: Vec2 = ROLL_HALF_SIZE;
+    // Bir fizik adımında yuvarlanmanın kat ettiği yol (px).
+    const ROLL_STEP: f32 = ROLL_SPEED * FIXED_DT;
+    // 64 Hz'te süre adıma yuvarlanır: roll en fazla bir adım uzun sürer, bir adımlık yol fazla gider.
+    const ROLL_TIME_TOLERANCE: f32 = FIXED_DT + 1e-4;
+    const ROLL_DISTANCE_TOLERANCE: f32 = ROLL_STEP + 0.01;
+
+    #[test]
+    fn test_roll_stand_up_fits_in_open_space_and_keeps_feet() {
+        let pos = Vec2::new(50.0, 100.0 + R.y);
+        let stand = stand_up_position(pos, R, H, &[]).expect("Boşlukta ayağa kalkılmalı");
+
+        assert!((stand.x - pos.x).abs() < 1e-4, "Ayağa kalkınca x değişmemeli: beklenen {}, çıkan {}", pos.x, stand.x);
+        assert!(
+            (stand.y - (100.0 + H.y)).abs() < 1e-3,
+            "Merkez yükseklik farkı kadar yukarı çıkmalı: beklenen {}, çıkan {}", 100.0 + H.y, stand.y
+        );
+        assert!(
+            ((stand.y - H.y) - (pos.y - R.y)).abs() < 1e-3,
+            "Ayak yüksekliği korunmalı: beklenen {}, çıkan {}", pos.y - R.y, stand.y - H.y
+        );
+    }
+
+    #[test]
+    fn test_roll_stand_up_none_under_low_ceiling() {
+        let feet = 100.0;
+        let pos = Vec2::new(50.0, feet + R.y);
+        // Alt kenarı ayakların `gap` tile üstünde olan tavan karosu, `dx` px yana kaymış.
+        let ceiling = |gap: f32, dx: f32| Rect::from_center_size(
+            Vec2::new(pos.x + dx, feet + gap * TILE + TILE / 2.0), Vec2::splat(TILE),
+        );
+
+        assert!(stand_up_position(pos, R, H, &[ceiling(2.0, 0.0)]).is_none(), "2 tile'lık tavanın altında 3.8 tile'lık oyuncu ayağa kalkmamalı");
+        assert!(stand_up_position(pos, R, H, &[ceiling(3.0, 0.0)]).is_none(), "3 tile'lık tavanın altında 3.8 tile'lık oyuncu ayağa kalkmamalı");
+        assert!(stand_up_position(pos, R, H, &[ceiling(4.0, 0.0)]).is_some(), "4 tile'lık tavanın altında 3.8 tile'lık oyuncu ayağa kalkmalı");
+        // Tavan yalnızca kutunun kenarına biniyor (merkezin üstü boş): yine sığmaz.
+        assert!(stand_up_position(pos, R, H, &[ceiling(2.0, 18.0)]).is_none(), "Kutunun kenarına binen tavan da ayağa kalkmayı engellemeli");
+        // Engel listesinde sırası önemli değil: biri bile çakışıyorsa None.
+        let far = Rect::from_center_size(Vec2::new(500.0, 500.0), Vec2::splat(TILE));
+        assert!(stand_up_position(pos, R, H, &[far, ceiling(2.0, 0.0)]).is_none(), "Listedeki herhangi bir engel ayağa kalkmayı engellemeli");
+        assert!(stand_up_position(pos, R, H, &[ceiling(2.0, 0.0), far]).is_none(), "Listedeki herhangi bir engel ayağa kalkmayı engellemeli");
+    }
+
+    #[test]
+    fn test_roll_stand_up_uses_the_given_half_sizes() {
+        // Küçük kutular: yuvarlanan 4x4, ayakta 4x10 yarı boyut. Ayaklar y = 100.
+        let roll_half = Vec2::splat(4.0);
+        let stand_half = Vec2::new(4.0, 10.0);
+        let pos = Vec2::new(0.0, 100.0 + roll_half.y);
+        // Alt kenarı y = 124: 20 px'lik kutu sığar, 60.8 px'lik PLAYER_HALF_SIZE kutusu sığmaz.
+        let ceiling = Rect::from_center_size(Vec2::new(0.0, 132.0), Vec2::splat(TILE));
+
+        let stand = stand_up_position(pos, roll_half, stand_half, &[ceiling])
+            .expect("Verilen ayakta kutusu (20 px) 24 px'lik boşluğa sığar");
+        assert!((stand.y - 110.0).abs() < 1e-3, "Merkez verilen boyutlara göre hesaplanmalı: beklenen 110, çıkan {}", stand.y);
+
+        // Tersi: PLAYER_HALF_SIZE sığardı ama verilen dev kutu (yarı boyut 40x40) sığmaz.
+        let high_ceiling = Rect::from_center_size(Vec2::new(0.0, 100.0 + 4.0 * TILE + TILE / 2.0), Vec2::splat(TILE));
+        assert!(stand_up_position(Vec2::new(0.0, 100.0 + R.y), R, H, &[high_ceiling]).is_some(), "Kontrol: oyuncu kutusu 4 tile'lık boşluğa sığar");
+        assert!(
+            stand_up_position(Vec2::new(0.0, 100.0 + R.y), R, Vec2::splat(40.0), &[high_ceiling]).is_none(),
+            "80 px'lik kutu 64 px'lik boşluğa sığmamalı (stand_half kullanılmalı)"
+        );
+
+        // roll_half da verilen değerden okunmalı: ayaklar pos.y - roll_half.y'dedir.
+        let tall_roll = Vec2::new(4.0, 20.0);
+        let stand = stand_up_position(Vec2::new(0.0, 100.0 + tall_roll.y), tall_roll, Vec2::new(4.0, 30.0), &[]).unwrap();
+        assert!((stand.y - 130.0).abs() < 1e-3, "Ayaklar verilen roll_half'a göre bulunmalı: beklenen 130, çıkan {}", stand.y);
+    }
+
+    #[test]
+    fn test_roll_stand_up_touching_edges_is_not_a_collision() {
+        let feet = 100.0;
+        let pos = Vec2::new(50.0, feet + R.y);
+        let floor = Rect::from_center_size(Vec2::new(pos.x, feet - TILE / 2.0), Vec2::splat(TILE));
+        let ceiling = Rect::from_center_size(Vec2::new(pos.x, feet + 2.0 * H.y + TILE / 2.0), Vec2::splat(TILE));
+        let left = Rect::from_center_size(Vec2::new(pos.x - H.x - TILE / 2.0, feet + H.y), Vec2::splat(TILE));
+        let right = Rect::from_center_size(Vec2::new(pos.x + H.x + TILE / 2.0, feet + H.y), Vec2::splat(TILE));
+
+        let stand = stand_up_position(pos, R, H, &[floor, ceiling, left, right]);
+        assert!(stand.is_some(), "Zemine, tavana ve yan duvarlara kenar kenara temas ayağa kalkmayı engellememeli");
+    }
+
+    // Gerçek zincir, player_roll yerinde: girdi -> roll -> yerçekimi -> fizik -> tutunma.
+    fn roll_app() -> App {
+        let mut app = App::new();
+        let mut time = Time::<Fixed>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(FIXED_DT));
+        app.insert_resource(time);
+        app.insert_resource(ButtonInput::<KeyCode>::default());
+        app.add_systems(
+            Update,
+            (player_input, player_roll, player_gravity_and_jump, player_physics_sweep, player_ledge_climb).chain(),
+        );
+        app
+    }
+
+    // Yalnızca player_roll: tek adımın yazdığı değerleri fizik karışmadan okumak için.
+    fn roll_only_app() -> App {
+        let mut app = App::new();
+        let mut time = Time::<Fixed>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(FIXED_DT));
+        app.insert_resource(time);
+        app.add_systems(Update, player_roll);
+        app
+    }
+
+    // Karo sütunları `from..=to`, karo merkezi y = `y`.
+    fn spawn_floor(app: &mut App, from: i32, to: i32, y: f32) {
+        for i in from..=to {
+            spawn_wall(app, i as f32 * TILE, y);
+        }
+    }
+
+    // Sol kenarı x = `left` olan, `cols` karo uzunluğunda alçak tavan: altında 2 tile boşluk kalır.
+    fn spawn_low_ceiling(app: &mut App, left: f32, cols: i32) {
+        for col in 0..cols {
+            for row in 3..=5 {
+                spawn_wall(app, left + TILE / 2.0 + col as f32 * TILE, row as f32 * TILE);
+            }
+        }
+    }
+
+    // Ayakları zeminde (y = FLOOR_TOP), yerde duran oyuncu.
+    fn spawn_roller(app: &mut App, x: f32) -> Entity {
+        app.world_mut().spawn((
+            Player { is_grounded: true, ..default() },
+            Transform::from_xyz(x, FLOOR_TOP + H.y, 0.0),
+            GlobalTransform::default(),
+        )).id()
+    }
+
+    fn press(app: &mut App, key: KeyCode) {
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(key);
+    }
+
+    fn release(app: &mut App, key: KeyCode) {
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().release(key);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct RollSample {
+        x: f32,
+        feet: f32, // dünya y'si, o anki half_size'a göre
+        half: Vec2,
+        rolling: bool,
+        grounded: bool,
+        cooldown: f32,
+    }
+
+    fn roll_sample(app: &App, player: Entity) -> RollSample {
+        let pos = app.world().get::<Transform>(player).unwrap().translation;
+        let state = app.world().get::<Player>(player).unwrap();
+        RollSample {
+            x: pos.x,
+            feet: pos.y - state.half_size.y,
+            half: state.half_size,
+            rolling: state.roll.is_some(),
+            grounded: state.is_grounded,
+            cooldown: state.roll_cooldown,
+        }
+    }
+
+    // Bir fizik adımı koşturur; InputPlugin'in yaptığı gibi just_pressed'i adım sonunda temizler.
+    fn roll_step(app: &mut App, player: Entity) -> RollSample {
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear();
+        roll_sample(app, player)
+    }
+
+    fn roll_run(app: &mut App, player: Entity, steps: usize) -> Vec<RollSample> {
+        (0..steps).map(|_| roll_step(app, player)).collect()
+    }
+
+    struct FlatRoll {
+        start_x: f32,
+        samples: Vec<RollSample>,
+    }
+
+    impl FlatRoll {
+        fn rolling_steps(&self) -> usize {
+            self.samples.iter().filter(|s| s.rolling).count()
+        }
+        fn duration(&self) -> f32 {
+            self.rolling_steps() as f32 * FIXED_DT
+        }
+        // Yuvarlanırken kat edilen yol (işaretli): son yuvarlanma adımındaki x - başlangıç x.
+        fn travelled(&self) -> f32 {
+            self.samples.iter().rev().find(|s| s.rolling).map_or(0.0, |s| s.x - self.start_x)
+        }
+        fn last(&self) -> RollSample {
+            *self.samples.last().unwrap()
+        }
+    }
+
+    // Düz zeminde (41 karo) x = 0'dan, verilen tuşlar basılıyken ShiftLeft ile yuvarlanır.
+    fn roll_on_flat_ground(held: &[KeyCode], facing: f32) -> FlatRoll {
+        let mut app = roll_app();
+        spawn_floor(&mut app, -20, 20, 0.0);
+        let player = spawn_roller(&mut app, 0.0);
+        app.world_mut().get_mut::<Player>(player).unwrap().facing = facing;
+        for key in held {
+            press(&mut app, *key);
+        }
+        press(&mut app, KeyCode::ShiftLeft);
+        FlatRoll { start_x: 0.0, samples: roll_run(&mut app, player, 60) }
+    }
+
+    #[test]
+    fn test_roll_flat_ground_distance_is_about_five_tiles() {
+        let roll = roll_on_flat_ground(&[], 1.0);
+
+        assert!(roll.rolling_steps() > 0, "ShiftLeft yerdeyken yuvarlanmayı başlatmalı");
+        assert!(
+            (roll.travelled() - ROLL_DISTANCE).abs() <= ROLL_DISTANCE_TOLERANCE,
+            "Yuvarlanma {} px (± {:.2}) gitmeli, çıkan {:.2} px ({:.2} tile)",
+            ROLL_DISTANCE, ROLL_DISTANCE_TOLERANCE, roll.travelled(), roll.travelled() / TILE
+        );
+        // Tuş basılı değilken roll bitince oyuncu durur: toplam yol = roll yolu.
+        assert!(
+            (roll.last().x - roll.travelled()).abs() < 0.01,
+            "Roll bitince oyuncu olduğu yerde durmalı: roll sonu x = {:.2}, son x = {:.2}", roll.travelled(), roll.last().x
+        );
+    }
+
+    #[test]
+    fn test_roll_forces_roll_speed_every_step() {
+        // Yön tuşu yok: player_input her adım velocity.x'i sıfırlar, roll her adım geri yazmalı.
+        let roll = roll_on_flat_ground(&[], 1.0);
+        let mut prev_x = roll.start_x;
+        for (i, s) in roll.samples.iter().enumerate() {
+            if s.rolling {
+                assert!(
+                    (s.x - prev_x - ROLL_STEP).abs() < 1e-3,
+                    "Adım {}: yuvarlanırken adım başı {:.3} px gidilmeli, çıkan {:.3} px", i, ROLL_STEP, s.x - prev_x
+                );
+            }
+            prev_x = s.x;
+        }
+    }
+
+    #[test]
+    fn test_roll_flat_ground_duration_is_about_roll_time() {
+        let roll = roll_on_flat_ground(&[], 1.0);
+
+        assert!(
+            (roll.duration() - ROLL_TIME).abs() <= ROLL_TIME_TOLERANCE,
+            "Yuvarlanma {} sn (± {:.4}) sürmeli, çıkan {:.4} sn ({} adım)",
+            ROLL_TIME, ROLL_TIME_TOLERANCE, roll.duration(), roll.rolling_steps()
+        );
+        assert!(!roll.last().rolling, "60 adım sonra yuvarlanma bitmiş olmalı");
+    }
+
+    #[test]
+    fn test_roll_shrinks_hitbox_and_restores_it_exactly() {
+        let roll = roll_on_flat_ground(&[], 1.0);
+
+        for (i, s) in roll.samples.iter().enumerate() {
+            let expected = if s.rolling { R } else { H };
+            assert_eq!(
+                s.half, expected,
+                "Adım {} (yuvarlanıyor: {}): half_size {:?} olmalı, çıkan {:?}", i, s.rolling, expected, s.half
+            );
+        }
+        assert_eq!(roll.last().half, PLAYER_HALF_SIZE, "Roll bitince kutu tam eski boyutuna dönmeli");
+    }
+
+    #[test]
+    fn test_roll_feet_stay_on_floor_on_flat_ground() {
+        let roll = roll_on_flat_ground(&[], 1.0);
+
+        for (i, s) in roll.samples.iter().enumerate() {
+            assert!(
+                (s.feet - FLOOR_TOP).abs() < 0.05,
+                "Adım {} (yuvarlanıyor: {}): ayaklar zeminde (y = {}) kalmalı, çıkan {:.3}", i, s.rolling, FLOOR_TOP, s.feet
+            );
+            assert!(s.grounded, "Adım {} (yuvarlanıyor: {}): düz zeminde oyuncu yerden kesilmemeli", i, s.rolling);
+        }
+    }
+
+    #[test]
+    fn test_roll_start_step_shrinks_hitbox_keeps_feet_and_clears_buffer() {
+        let mut app = roll_only_app();
+        let feet = 100.0;
+        let player = app.world_mut().spawn((
+            Player { is_grounded: true, roll_buffer: ROLL_BUFFER_TIME, ..default() },
+            Transform::from_xyz(7.0, feet + H.y, 0.0),
+        )).id();
+        app.update();
+
+        let pos = app.world().get::<Transform>(player).unwrap().translation;
+        let state = app.world().get::<Player>(player).unwrap();
+        let roll = state.roll.expect("Yerde, bekleyen istekle yuvarlanma başlamalı");
+        assert_eq!(roll.dir, 1.0, "Yön tuşu yokken yön facing (+1) olmalı, çıkan {}", roll.dir);
+        assert_eq!(roll.stand_half_size, H, "Ayaktaki kutu saklanmalı: beklenen {:?}, çıkan {:?}", H, roll.stand_half_size);
+        assert_eq!(state.half_size, R, "Kutu ROLL_HALF_SIZE'a küçülmeli: beklenen {:?}, çıkan {:?}", R, state.half_size);
+        assert!(
+            (pos.y - (feet + R.y)).abs() < 1e-3,
+            "Merkez aşağı inmeli ki ayaklar y = {} kalsın: beklenen merkez {}, çıkan {}", feet, feet + R.y, pos.y
+        );
+        assert_eq!(pos.x, 7.0, "player_roll x konumuna dokunmamalı (onu fizik taşır), çıkan {}", pos.x);
+        assert_eq!(state.roll_buffer, 0.0, "Başlayınca istek temizlenmeli, kalan {}", state.roll_buffer);
+        assert!(
+            (state.velocity.x - ROLL_SPEED).abs() < 1e-3,
+            "Başladığı adımda da hız roll hızı olmalı: beklenen {}, çıkan {}", ROLL_SPEED, state.velocity.x
+        );
+    }
+
+    #[test]
+    fn test_roll_start_step_lowers_center_by_the_players_own_height_difference() {
+        // Ayaktaki kutu bilerek PLAYER_HALF_SIZE'dan farklı: fark sabitten değil, oyuncunun kutusundan hesaplanmalı.
+        let stand = Vec2::new(10.0, 24.0);
+        let mut app = roll_only_app();
+        let feet = 100.0;
+        let player = app.world_mut().spawn((
+            Player { is_grounded: true, roll_buffer: ROLL_BUFFER_TIME, half_size: stand, ..default() },
+            Transform::from_xyz(0.0, feet + stand.y, 0.0),
+        )).id();
+        app.update();
+
+        let pos = app.world().get::<Transform>(player).unwrap().translation;
+        let state = app.world().get::<Player>(player).unwrap();
+        let roll = state.roll.expect("Yuvarlanma başlamalı");
+        assert_eq!(roll.stand_half_size, stand, "Oyuncunun kendi kutusu saklanmalı: beklenen {:?}, çıkan {:?}", stand, roll.stand_half_size);
+        assert!(
+            (pos.y - (feet + R.y)).abs() < 1e-3,
+            "Merkez {} px inmeli ki ayaklar y = {} kalsın: beklenen merkez {}, çıkan {}", stand.y - R.y, feet, feet + R.y, pos.y
+        );
+    }
+
+    // Süresi dolmak üzere olan, ayakları y = 100'de yuvarlanan oyuncu (ayaktaki kutusu `stand`).
+    fn spawn_ending_roller(app: &mut App, stand: Vec2) -> Entity {
+        app.world_mut().spawn((
+            Player {
+                is_grounded: true,
+                half_size: R,
+                roll: Some(Roll { dir: -1.0, elapsed: ROLL_TIME, stand_half_size: stand }),
+                ..default()
+            },
+            Transform::from_xyz(0.0, 100.0 + R.y, 0.0),
+        )).id()
+    }
+
+    #[test]
+    fn test_roll_end_step_restores_stored_hitbox_keeps_feet_and_sets_cooldown() {
+        // Saklanan kutu bilerek PLAYER_HALF_SIZE'dan farklı: sabit değil, saklanan kullanılmalı.
+        let stand = Vec2::new(10.0, 24.0);
+        let mut app = roll_only_app();
+        let player = spawn_ending_roller(&mut app, stand);
+        app.update();
+
+        let pos = app.world().get::<Transform>(player).unwrap().translation;
+        let state = app.world().get::<Player>(player).unwrap();
+        assert!(state.roll.is_none(), "Süre dolunca ve yer varken yuvarlanma bitmeli");
+        assert_eq!(state.half_size, stand, "Saklanan kutuya dönülmeli: beklenen {:?}, çıkan {:?}", stand, state.half_size);
+        assert!(
+            (pos.y - (100.0 + stand.y)).abs() < 1e-3,
+            "Merkez yukarı çıkmalı ki ayaklar y = 100 kalsın: beklenen merkez {}, çıkan {}", 100.0 + stand.y, pos.y
+        );
+        assert!(
+            (state.roll_cooldown - ROLL_COOLDOWN).abs() < 1e-6,
+            "Ayağa kalkınca bekleme süresi başlamalı: beklenen {}, çıkan {}", ROLL_COOLDOWN, state.roll_cooldown
+        );
+    }
+
+    #[test]
+    fn test_roll_end_step_keeps_rolling_when_blocked_above() {
+        // Ayakların 2 tile üstünde tavan: duvar engeller, platform engellemez.
+        let ceiling_y = 100.0 + 2.0 * TILE + TILE / 2.0;
+        let cases: [(&str, bool, &dyn Fn(&mut App, f32, f32)); 2] = [
+            ("duvar", true, &spawn_wall),
+            ("platform", false, &spawn_platform),
+        ];
+        for (name, blocks, spawn_tile) in cases {
+            let mut app = roll_only_app();
+            spawn_tile(&mut app, 0.0, ceiling_y);
+            let player = spawn_ending_roller(&mut app, H);
+            app.update();
+
+            let pos = app.world().get::<Transform>(player).unwrap().translation;
+            let state = app.world().get::<Player>(player).unwrap();
+            if blocks {
+                assert!(state.roll.is_some(), "Tavan ({}) varken ayağa kalkılmamalı", name);
+                assert_eq!(state.half_size, R, "Tavan ({}) altında kutu küçük kalmalı, çıkan {:?}", name, state.half_size);
+                assert!((pos.y - (100.0 + R.y)).abs() < 1e-3, "Tavan ({}) altında merkez yerinde kalmalı, çıkan {}", name, pos.y);
+                assert!(
+                    (state.velocity.x - (-ROLL_SPEED)).abs() < 1e-3,
+                    "Tavan ({}) altında roll hızı sürmeli: beklenen {}, çıkan {}", name, -ROLL_SPEED, state.velocity.x
+                );
+                assert!(state.roll_cooldown <= 0.0, "Tavan ({}) altında bekleme süresi başlamamalı, çıkan {}", name, state.roll_cooldown);
+            } else {
+                assert!(state.roll.is_none(), "Üstteki karo ({}) ayağa kalkmayı engellememeli", name);
+                assert_eq!(state.half_size, H, "Üstteki karo ({}) varken de kutu geri dönmeli, çıkan {:?}", name, state.half_size);
+            }
+        }
+    }
+
+    #[test]
+    fn test_roll_restores_a_custom_standing_hitbox() {
+        let stand = Vec2::new(10.0, 24.0);
+        let mut app = roll_app();
+        spawn_floor(&mut app, -20, 20, 0.0);
+        let player = app.world_mut().spawn((
+            Player { is_grounded: true, half_size: stand, ..default() },
+            Transform::from_xyz(0.0, FLOOR_TOP + stand.y, 0.0),
+            GlobalTransform::default(),
+        )).id();
+        press(&mut app, KeyCode::ShiftLeft);
+        let samples = roll_run(&mut app, player, 60);
+
+        assert!(samples.iter().any(|s| s.rolling), "Yuvarlanma başlamalı");
+        for (i, s) in samples.iter().enumerate() {
+            let expected = if s.rolling { R } else { stand };
+            assert_eq!(s.half, expected, "Adım {}: half_size {:?} olmalı, çıkan {:?}", i, expected, s.half);
+            assert!((s.feet - FLOOR_TOP).abs() < 0.05, "Adım {}: ayaklar zeminde (y = {}) kalmalı, çıkan {:.3}", i, FLOOR_TOP, s.feet);
+        }
+    }
+
+    #[test]
+    fn test_roll_cooldown_blocks_restart_then_expires() {
+        let mut app = roll_app();
+        spawn_floor(&mut app, -40, 40, 0.0);
+        let player = spawn_roller(&mut app, 0.0);
+        press(&mut app, KeyCode::ShiftLeft);
+
+        // İlk roll bitene kadar koş.
+        let mut ended = None;
+        let mut was_rolling = false;
+        for _ in 0..60 {
+            let s = roll_step(&mut app, player);
+            if was_rolling && !s.rolling {
+                ended = Some(s);
+                break;
+            }
+            was_rolling = s.rolling;
+        }
+        let ended = ended.expect("İlk yuvarlanma 60 adımda başlayıp bitmeli");
+        assert!(
+            (ended.cooldown - ROLL_COOLDOWN).abs() < 1e-6,
+            "Roll bittiği adımda bekleme süresi {} olmalı, çıkan {}", ROLL_COOLDOWN, ended.cooldown
+        );
+
+        // Bekleme sürerken yeniden bas: başlamamalı. İstek (0.1 sn) bekleme süresinden (0.3 sn) önce ölür.
+        release(&mut app, KeyCode::ShiftLeft);
+        press(&mut app, KeyCode::ShiftLeft);
+        let waiting = roll_run(&mut app, player, 40);
+        assert!(
+            waiting.iter().all(|s| !s.rolling),
+            "Bekleme süresinde basılan roll başlamamalı; süresi dolan istek sonradan da çalışmamalı"
+        );
+        let cooled_steps = waiting.iter().position(|s| s.cooldown <= 0.0).map(|i| i + 1);
+        let cooled_time = cooled_steps.map_or(f32::INFINITY, |n| n as f32 * FIXED_DT);
+        assert!(
+            (cooled_time - ROLL_COOLDOWN).abs() <= ROLL_TIME_TOLERANCE,
+            "Bekleme süresi {} sn'de bitmeli, çıkan {} sn", ROLL_COOLDOWN, cooled_time
+        );
+
+        // Bekleme bitti: yeni basış yuvarlanmayı başlatmalı.
+        release(&mut app, KeyCode::ShiftLeft);
+        press(&mut app, KeyCode::ShiftLeft);
+        let again = roll_step(&mut app, player);
+        assert!(again.rolling, "Bekleme süresi bitince yeniden yuvarlanılabilmeli (kalan bekleme {})", again.cooldown);
+    }
+
+    #[test]
+    fn test_roll_cannot_start_in_air() {
+        let mut app = roll_app();
+        spawn_floor(&mut app, -20, 20, 0.0);
+        let player = app.world_mut().spawn((
+            Player::default(),
+            Transform::from_xyz(0.0, FLOOR_TOP + 6.0 * TILE + H.y, 0.0),
+            GlobalTransform::default(),
+        )).id();
+        press(&mut app, KeyCode::ShiftLeft);
+        let samples = roll_run(&mut app, player, 120);
+
+        assert!(samples.iter().all(|s| !s.rolling), "Havadayken yuvarlanma başlamamalı (istek inişten önce ölür)");
+        assert!(samples.iter().all(|s| s.half == H), "Havada basılan roll kutuyu küçültmemeli");
+        let last = samples.last().unwrap();
+        assert!(last.grounded && (last.feet - FLOOR_TOP).abs() < 0.05, "Oyuncu normal şekilde yere inmeli, ayak y = {}", last.feet);
+    }
+
+    #[test]
+    fn test_roll_buffered_press_starts_on_landing() {
+        let mut app = roll_app();
+        spawn_floor(&mut app, -20, 20, 0.0);
+        // Ayaklar zeminin 2 px üstünde: iniş 3 adım sürer, istek 6 adım yaşar.
+        let player = app.world_mut().spawn((
+            Player::default(),
+            Transform::from_xyz(0.0, FLOOR_TOP + 2.0 + H.y, 0.0),
+            GlobalTransform::default(),
+        )).id();
+        press(&mut app, KeyCode::ShiftLeft);
+        let samples = roll_run(&mut app, player, 30);
+
+        let first = samples.iter().position(|s| s.rolling).expect("İnişten hemen önce basılan roll inince başlamalı");
+        assert!(first >= 1, "Yuvarlanma havadayken (ilk adımda) başlamamalı");
+        assert!(samples[first - 1].grounded, "Yuvarlanma ancak oyuncu yere değdikten sonra başlamalı (adım {})", first);
+        assert!(
+            (samples[first].feet - FLOOR_TOP).abs() < 0.05,
+            "Yuvarlanma başladığında ayaklar zeminde olmalı, çıkan {:.3}", samples[first].feet
+        );
+    }
+
+    #[test]
+    fn test_roll_buffer_expires() {
+        let mut app = roll_only_app();
+        let player = app.world_mut().spawn((
+            Player { roll_buffer: ROLL_BUFFER_TIME, ..default() }, // havada
+            Transform::from_xyz(0.0, 500.0, 0.0),
+        )).id();
+
+        // 0.1 sn = 6.4 adım: 7. adımda istek ölmüş olmalı.
+        for _ in 0..7 {
+            app.update();
+        }
+        let buffer = app.world().get::<Player>(player).unwrap().roll_buffer;
+        assert!(buffer <= 0.0, "İstek {} sn sonra bitmiş olmalı, kalan {}", ROLL_BUFFER_TIME, buffer);
+
+        app.world_mut().get_mut::<Player>(player).unwrap().is_grounded = true;
+        app.update();
+        assert!(app.world().get::<Player>(player).unwrap().roll.is_none(), "Süresi dolmuş istek yuvarlanma başlatmamalı");
+    }
+
+    #[test]
+    fn test_roll_start_conditions() {
+        // (ad, hazırlık, başlamalı mı)
+        let climb = LedgeClimb { from: Vec2::ZERO, to: Vec2::new(10.0, 40.0), elapsed: 0.0 };
+        let cases: [(&str, Player, bool); 6] = [
+            ("yerde + istek", Player { is_grounded: true, roll_buffer: ROLL_BUFFER_TIME, ..default() }, true),
+            ("istek yok", Player { is_grounded: true, ..default() }, false),
+            ("havada", Player { is_grounded: false, roll_buffer: ROLL_BUFFER_TIME, ..default() }, false),
+            ("bekleme süresinde", Player { is_grounded: true, roll_buffer: ROLL_BUFFER_TIME, roll_cooldown: 0.2, ..default() }, false),
+            ("kenara tırmanırken", Player { is_grounded: true, roll_buffer: ROLL_BUFFER_TIME, ledge_climb: Some(climb), ..default() }, false),
+            // Bekleme süresi bu adımda bitiyor: aynı adımda başlayabilir.
+            ("bekleme az önce bitti", Player { is_grounded: true, roll_buffer: ROLL_BUFFER_TIME, roll_cooldown: FIXED_DT / 2.0, ..default() }, true),
+        ];
+        for (name, state, should_start) in cases {
+            let mut app = roll_only_app();
+            let y = 100.0 + state.half_size.y;
+            let player = app.world_mut().spawn((state, Transform::from_xyz(0.0, y, 0.0))).id();
+            app.update();
+
+            let pos = app.world().get::<Transform>(player).unwrap().translation;
+            let state = app.world().get::<Player>(player).unwrap();
+            assert_eq!(state.roll.is_some(), should_start, "Durum '{}': yuvarlanma başlamalı mı = {}", name, should_start);
+            if !should_start {
+                assert_eq!(state.half_size, H, "Durum '{}': başlamayan roll kutuya dokunmamalı, çıkan {:?}", name, state.half_size);
+                assert_eq!(pos.y, y, "Durum '{}': başlamayan roll konuma dokunmamalı, çıkan {}", name, pos.y);
+            }
+        }
+    }
+
+    #[test]
+    fn test_roll_direction_uses_move_dir_else_facing() {
+        // (basılı tuşlar, facing, beklenen yön)
+        let cases: [(&[KeyCode], f32, f32); 5] = [
+            (&[], 1.0, 1.0),
+            (&[], -1.0, -1.0),
+            (&[KeyCode::KeyD], 1.0, 1.0),
+            (&[KeyCode::KeyA], 1.0, -1.0),  // basılı tuş, eski bakış yönünü ezer
+            (&[KeyCode::KeyD], -1.0, 1.0),
+        ];
+        for (held, facing, dir) in cases {
+            let roll = roll_on_flat_ground(held, facing);
+            assert!(roll.rolling_steps() > 0, "Tuşlar {:?}, facing {}: yuvarlanma başlamalı", held, facing);
+            assert!(
+                (roll.travelled() - dir * ROLL_DISTANCE).abs() <= ROLL_DISTANCE_TOLERANCE,
+                "Tuşlar {:?}, facing {}: {} px gidilmeli, çıkan {:.2} px", held, facing, dir * ROLL_DISTANCE, roll.travelled()
+            );
+        }
+    }
+
+    #[test]
+    fn test_roll_start_step_picks_direction() {
+        // (move_dir, facing, beklenen yön)
+        for (move_dir, facing, dir) in [(0.0, 1.0, 1.0), (0.0, -1.0, -1.0), (-1.0, 1.0, -1.0), (1.0, -1.0, 1.0)] {
+            let mut app = roll_only_app();
+            let player = app.world_mut().spawn((
+                Player { is_grounded: true, roll_buffer: ROLL_BUFFER_TIME, move_dir, facing, ..default() },
+                Transform::from_xyz(0.0, 100.0 + H.y, 0.0),
+            )).id();
+            app.update();
+
+            let state = app.world().get::<Player>(player).unwrap();
+            let roll = state.roll.expect("Yuvarlanma başlamalı");
+            assert_eq!(roll.dir, dir, "move_dir {}, facing {}: yön {} olmalı, çıkan {}", move_dir, facing, dir, roll.dir);
+            assert!(
+                (state.velocity.x - dir * ROLL_SPEED).abs() < 1e-3,
+                "move_dir {}, facing {}: hız {} olmalı, çıkan {}", move_dir, facing, dir * ROLL_SPEED, state.velocity.x
+            );
+        }
+    }
+
+    #[test]
+    fn test_roll_left_mirrors_right() {
+        let right = roll_on_flat_ground(&[], 1.0);
+        let left = roll_on_flat_ground(&[], -1.0);
+
+        assert!(left.travelled() < 0.0, "Sola yuvarlanma x'i azaltmalı, çıkan {:.2} px", left.travelled());
+        assert!(
+            (left.travelled() + right.travelled()).abs() < 0.01,
+            "Sol ve sağ yuvarlanma aynı yolu gitmeli: sağ {:.3} px, sol {:.3} px", right.travelled(), left.travelled()
+        );
+        assert_eq!(left.rolling_steps(), right.rolling_steps(), "Sol ve sağ yuvarlanma aynı sürmeli");
+        assert_eq!(left.last().half, H, "Sola yuvarlanınca da kutu geri dönmeli");
+        assert!((left.last().feet - FLOOR_TOP).abs() < 0.05, "Sola yuvarlanınca da ayaklar zeminde kalmalı, çıkan {}", left.last().feet);
+    }
+
+    #[test]
+    fn test_roll_direction_is_locked_and_ignores_walk_input() {
+        let mut app = roll_app();
+        spawn_floor(&mut app, -20, 20, 0.0);
+        let player = spawn_roller(&mut app, 0.0);
+        press(&mut app, KeyCode::KeyD);
+        press(&mut app, KeyCode::ShiftLeft);
+
+        let mut prev_x = 0.0;
+        let mut rolling_steps = 0;
+        for i in 0..60 {
+            if i == 5 {
+                // Yuvarlanırken ters yöne bas: roll yönünü ve hızını değiştirmemeli.
+                release(&mut app, KeyCode::KeyD);
+                press(&mut app, KeyCode::KeyA);
+            }
+            let s = roll_step(&mut app, player);
+            if s.rolling {
+                rolling_steps += 1;
+                assert!(
+                    (s.x - prev_x - ROLL_STEP).abs() < 1e-3,
+                    "Adım {}: yürüme girdisi roll hızını değiştirmemeli: beklenen {:.3} px, çıkan {:.3} px", i, ROLL_STEP, s.x - prev_x
+                );
+            }
+            prev_x = s.x;
+        }
+        assert!(rolling_steps > 5, "Yuvarlanma ters tuşa basılınca kesilmemeli, süren adım = {}", rolling_steps);
+    }
+
+    #[test]
+    fn test_roll_pressing_roll_or_jump_mid_roll_changes_nothing() {
+        let plain = roll_on_flat_ground(&[], 1.0);
+
+        let mut app = roll_app();
+        spawn_floor(&mut app, -20, 20, 0.0);
+        let player = spawn_roller(&mut app, 0.0);
+        press(&mut app, KeyCode::ShiftLeft);
+        let mut samples = Vec::new();
+        for i in 0..60 {
+            if i == 5 {
+                release(&mut app, KeyCode::ShiftLeft);
+                press(&mut app, KeyCode::ShiftLeft);
+                press(&mut app, KeyCode::Space);
+            }
+            samples.push(roll_step(&mut app, player));
+        }
+        let pressed = FlatRoll { start_x: 0.0, samples };
+
+        assert_eq!(
+            pressed.rolling_steps(), plain.rolling_steps(),
+            "Yuvarlanırken tekrar basmak süreyi değiştirmemeli: beklenen {} adım, çıkan {}", plain.rolling_steps(), pressed.rolling_steps()
+        );
+        assert!(
+            (pressed.travelled() - plain.travelled()).abs() < 0.01,
+            "Yuvarlanırken tekrar basmak yolu değiştirmemeli: beklenen {:.2} px, çıkan {:.2} px", plain.travelled(), pressed.travelled()
+        );
+        for (i, s) in pressed.samples.iter().enumerate() {
+            assert!(
+                (s.feet - FLOOR_TOP).abs() < 0.05,
+                "Adım {}: yuvarlanırken zıplama/yeniden roll ayakları zeminden ayırmamalı, ayak y = {:.3}", i, s.feet
+            );
+            let expected = if s.rolling { R } else { H };
+            assert_eq!(s.half, expected, "Adım {}: half_size {:?} olmalı, çıkan {:?}", i, expected, s.half);
+        }
+    }
+
+    #[test]
+    fn test_roll_passes_under_two_tile_gap_that_blocks_walking() {
+        // Alçak tavan x = 40..72, altında 2 tile boşluk. Oyuncunun ön yüzü tavana 2 px.
+        let gap_left = 40.0;
+        let gap_right = gap_left + 2.0 * TILE;
+        let start_x = gap_left - H.x - 2.0;
+
+        let mut walk = roll_app();
+        spawn_floor(&mut walk, -20, 20, 0.0);
+        spawn_low_ceiling(&mut walk, gap_left, 2);
+        let walker = spawn_roller(&mut walk, start_x);
+        press(&mut walk, KeyCode::KeyD);
+        let walked = *roll_run(&mut walk, walker, 200).last().unwrap();
+        assert!(
+            walked.x + H.x <= gap_left + 0.01,
+            "Yürüyen (3.8 tile) oyuncu 2 tile'lık boşluğa girememeli: ön yüz x = {:.2}, tavan x = {}", walked.x + H.x, gap_left
+        );
+
+        let mut roll = roll_app();
+        spawn_floor(&mut roll, -20, 20, 0.0);
+        spawn_low_ceiling(&mut roll, gap_left, 2);
+        let roller = spawn_roller(&mut roll, start_x);
+        press(&mut roll, KeyCode::ShiftLeft);
+        let samples = roll_run(&mut roll, roller, 120);
+        let last = samples.last().unwrap();
+
+        assert!(
+            last.x - H.x >= gap_right - 0.2,
+            "Yuvarlanan oyuncu boşluğun öbür tarafına geçmeli: arka yüz x = {:.2}, tavanın sonu x = {}", last.x - H.x, gap_right
+        );
+        assert!(!last.rolling, "Öbür tarafta yuvarlanma bitmiş olmalı");
+        assert_eq!(last.half, H, "Öbür tarafta kutu geri dönmeli, çıkan {:?}", last.half);
+        assert!(last.grounded && (last.feet - FLOOR_TOP).abs() < 0.05, "Öbür tarafta oyuncu zeminde durmalı, ayak y = {:.3}", last.feet);
+    }
+
+    #[test]
+    fn test_roll_is_extended_through_a_long_low_tunnel() {
+        // 8 tile'lık (128 px) tünel: 5 tile'lık roll içeride biter, çıkışa kadar uzamalı.
+        let tunnel_left = 40.0;
+        let tunnel_right = tunnel_left + 8.0 * TILE;
+        let mut app = roll_app();
+        spawn_floor(&mut app, -20, 40, 0.0);
+        spawn_low_ceiling(&mut app, tunnel_left, 8);
+        let player = spawn_roller(&mut app, tunnel_left - H.x - 2.0);
+        press(&mut app, KeyCode::ShiftLeft);
+        let samples = roll_run(&mut app, player, 200);
+
+        let mut inside = 0;
+        let mut prev_x = tunnel_left - H.x - 2.0;
+        for (i, s) in samples.iter().enumerate() {
+            // Ayaktaki kutu bu x'te tavanla çakışır mıydı?
+            let under_ceiling = s.x + H.x > tunnel_left + 0.2 && s.x - H.x < tunnel_right - 0.2;
+            if under_ceiling {
+                inside += 1;
+                assert!(s.rolling, "Adım {}: tünelin içinde (x = {:.2}) ayağa kalkılmamalı", i, s.x);
+                assert_eq!(s.half, R, "Adım {}: tünelin içinde kutu küçük kalmalı, çıkan {:?}", i, s.half);
+                assert!(
+                    (s.x - prev_x - ROLL_STEP).abs() < 1e-3,
+                    "Adım {}: uzayan roll hızını korumalı: beklenen {:.3} px, çıkan {:.3} px", i, ROLL_STEP, s.x - prev_x
+                );
+            }
+            assert!((s.feet - FLOOR_TOP).abs() < 0.05, "Adım {}: ayaklar zeminde kalmalı, çıkan {:.3}", i, s.feet);
+            prev_x = s.x;
+        }
+        let rolling_time = samples.iter().filter(|s| s.rolling).count() as f32 * FIXED_DT;
+        let last = samples.last().unwrap();
+
+        assert!(inside > 30, "Oyuncu tünele girmiş olmalı, içeride geçen adım = {}", inside);
+        assert!(
+            rolling_time > ROLL_TIME + 0.2,
+            "Tünelde roll uzamalı: {} sn'den belirgin uzun sürmeli, çıkan {:.3} sn", ROLL_TIME, rolling_time
+        );
+        assert!(!last.rolling, "Tünelden çıkınca yuvarlanma bitmeli");
+        assert_eq!(last.half, H, "Tünelden çıkınca kutu geri dönmeli, çıkan {:?}", last.half);
+        assert!(
+            last.x - H.x >= tunnel_right - 0.2,
+            "Oyuncu tünelin dışında ayağa kalkmalı: arka yüz x = {:.2}, tünel sonu x = {}", last.x - H.x, tunnel_right
+        );
+        assert!(
+            last.x - H.x <= tunnel_right + ROLL_STEP + 0.2,
+            "Oyuncu yer bulduğu ilk adımda ayağa kalkmalı: arka yüz x = {:.2}, tünel sonu x = {}", last.x - H.x, tunnel_right
+        );
+    }
+
+    #[test]
+    fn test_roll_wall_stops_motion_but_roll_ends_on_time() {
+        // 6 tile'lık duvar, sol yüzü x = 40. Oyuncu x = 0'dan sağa yuvarlanır: 27.2 px sonra dayanır.
+        let wall_left = 40.0;
+        let mut app = roll_app();
+        spawn_floor(&mut app, -20, 20, 0.0);
+        for row in 1..=6 {
+            spawn_wall(&mut app, wall_left + TILE / 2.0, row as f32 * TILE);
+        }
+        let player = spawn_roller(&mut app, 0.0);
+        press(&mut app, KeyCode::ShiftLeft);
+        let samples = roll_run(&mut app, player, 60);
+        let flat = roll_on_flat_ground(&[], 1.0);
+
+        for (i, s) in samples.iter().enumerate() {
+            assert!(s.x + s.half.x <= wall_left + 0.01, "Adım {}: oyuncu duvarın içine girmemeli, ön yüz x = {:.3}", i, s.x + s.half.x);
+            assert!((s.feet - FLOOR_TOP).abs() < 0.05, "Adım {}: ayaklar zeminde kalmalı, çıkan {:.3}", i, s.feet);
+        }
+        // 0.25 sn: duvara çoktan dayandı ama süre dolmadı, hâlâ yuvarlanıyor olmalı.
+        assert!(samples[15].x + R.x > wall_left - 0.1, "Adım 15'te oyuncu duvara dayanmış olmalı, ön yüz x = {:.2}", samples[15].x + R.x);
+        assert!(samples[15].rolling, "Duvara çarpmak yuvarlanmayı erken bitirmemeli");
+
+        let rolling_steps = samples.iter().filter(|s| s.rolling).count();
+        assert_eq!(
+            rolling_steps, flat.rolling_steps(),
+            "Duvara dayanan roll da aynı sürede bitmeli: beklenen {} adım, çıkan {}", flat.rolling_steps(), rolling_steps
+        );
+        let last = samples.last().unwrap();
+        assert!(!last.rolling, "Süre dolunca yuvarlanma bitmeli");
+        assert_eq!(last.half, H, "Duvarın dibinde kutu geri dönmeli, çıkan {:?}", last.half);
+        assert!(last.grounded, "Duvarın dibinde oyuncu yerde olmalı");
+    }
+
+    #[test]
+    fn test_roll_off_a_ledge_falls_and_ends_standing() {
+        // Üst zeminin sağ kenarı x = 40; alt zemin 4 tile aşağıda.
+        let lower_top = FLOOR_TOP - 4.0 * TILE;
+        let mut app = roll_app();
+        spawn_floor(&mut app, -8, 2, 0.0);
+        spawn_floor(&mut app, 0, 30, -4.0 * TILE);
+        let player = spawn_roller(&mut app, 10.0);
+        press(&mut app, KeyCode::ShiftLeft);
+        let samples = roll_run(&mut app, player, 120);
+
+        let airborne_rolling = samples.iter().filter(|s| s.rolling && !s.grounded && s.feet < FLOOR_TOP - 0.5).count();
+        assert!(airborne_rolling >= 3, "Kenardan çıkınca roll havada sürmeli ve yerçekimi çalışmalı, havada yuvarlanan adım = {}", airborne_rolling);
+        for (i, s) in samples.iter().enumerate() {
+            let expected = if s.rolling { R } else { H };
+            assert_eq!(s.half, expected, "Adım {}: half_size {:?} olmalı, çıkan {:?}", i, expected, s.half);
+        }
+        let rolling_steps = samples.iter().filter(|s| s.rolling).count();
+        assert!(
+            (rolling_steps as f32 * FIXED_DT - ROLL_TIME).abs() <= ROLL_TIME_TOLERANCE,
+            "Havada da roll {} sn sürmeli, çıkan {:.4} sn", ROLL_TIME, rolling_steps as f32 * FIXED_DT
+        );
+
+        let last = samples.last().unwrap();
+        assert!(!last.rolling, "Yuvarlanma bitmiş olmalı");
+        assert!(last.x - H.x > 40.0, "Oyuncu kenarın ötesine geçmiş olmalı, x = {:.2}", last.x);
+        assert!(last.grounded, "Oyuncu alt zemine inmiş olmalı");
+        assert!(
+            (last.feet - lower_top).abs() < 0.05,
+            "Oyuncu alt zeminde ayakta durmalı: beklenen ayak y = {}, çıkan {:.3}", lower_top, last.feet
+        );
+    }
+
+    #[test]
+    fn test_roll_no_ledge_grab_while_rolling() {
+        // 6 tile'lık bloğun yanında, ayakları zeminden 4.5 tile yukarıda düşen oyuncu, bloğa doğru basıyor.
+        let run = |rolling: bool| {
+            let mut app = ledge_app();
+            spawn_block(&mut app, 6, spawn_wall);
+            let half = if rolling { R } else { H };
+            let player = app.world_mut().spawn((
+                Player {
+                    move_dir: 1.0,
+                    half_size: half,
+                    roll: rolling.then_some(Roll { dir: 1.0, elapsed: 0.0, stand_half_size: H }),
+                    ..default()
+                },
+                Transform::from_xyz(BLOCK_LEFT - half.x - 0.5, FLOOR_TOP + 4.5 * TILE + half.y, 0.0),
+                GlobalTransform::default(),
+            )).id();
+            let mut climbed = false;
+            for _ in 0..40 {
+                app.update();
+                climbed |= app.world().get::<Player>(player).unwrap().ledge_climb.is_some();
+            }
+            climbed
+        };
+
+        assert!(run(false), "Kontrol: yuvarlanmayan oyuncu bu konumda kenara tutunur");
+        assert!(!run(true), "Yuvarlanırken kenara tutunma başlamamalı");
+    }
+
+    #[test]
+    fn test_roll_no_jump_while_rolling() {
+        let run = |rolling: bool| {
+            let mut app = jump_app();
+            let half = if rolling { R } else { H };
+            let player = app.world_mut().spawn((
+                Player {
+                    is_grounded: true,
+                    jump_buffer: 0.15,
+                    half_size: half,
+                    roll: rolling.then_some(Roll { dir: 1.0, elapsed: 0.0, stand_half_size: H }),
+                    ..default()
+                },
+                Transform::from_xyz(0.0, FLOOR_TOP + half.y, 0.0),
+                GlobalTransform::default(),
+            )).id();
+            let mut max_feet = FLOOR_TOP;
+            for _ in 0..8 {
+                app.update();
+                let y = app.world().get::<Transform>(player).unwrap().translation.y;
+                max_feet = f32::max(max_feet, y - half.y);
+            }
+            max_feet - FLOOR_TOP
+        };
+
+        assert!(run(false) > TILE, "Kontrol: yuvarlanmayan oyuncu zıplar, yükseklik = {} px", run(false));
+        assert!(run(true) < 0.05, "Yuvarlanırken zıplama başlamamalı, ayaklar {} px yükseldi", run(true));
+    }
+
+    #[test]
+    fn test_roll_ignores_drop_through_request() {
+        let run = |rolling: bool| {
+            let mut app = drop_app();
+            let half = if rolling { R } else { H };
+            let player = app.world_mut().spawn((
+                Player {
+                    is_grounded: true,
+                    drop_through_timer: DROP_THROUGH_TIME,
+                    half_size: half,
+                    roll: rolling.then_some(Roll { dir: 1.0, elapsed: 0.0, stand_half_size: H }),
+                    ..default()
+                },
+                Transform::from_xyz(0.0, PLATFORM_TOP + half.y, 0.0),
+                GlobalTransform::default(),
+            )).id();
+            for _ in 0..30 {
+                app.update();
+            }
+            app.world().get::<Transform>(player).unwrap().translation.y - half.y
+        };
+
+        assert!(run(false) < PLATFORM_TOP - TILE, "Kontrol: yuvarlanmayan oyuncu platformdan iner, ayak y = {}", run(false));
+        assert!((run(true) - PLATFORM_TOP).abs() < 0.1, "Yuvarlanırken platformdan inilmemeli, ayak y = {}", run(true));
+    }
+
+    #[test]
+    fn test_roll_input_sets_buffer() {
+        for key in [KeyCode::ShiftLeft, KeyCode::KeyL] {
+            let (mut app, player) = input_app(&[key]);
+            app.update();
+            let state = app.world().get::<Player>(player).unwrap();
+            assert_eq!(state.roll_buffer, ROLL_BUFFER_TIME, "{:?} yuvarlanma isteği yazmalı, çıkan {}", key, state.roll_buffer);
+            assert_eq!(state.jump_buffer, 0.0, "{:?} zıplama isteği yazmamalı", key);
+        }
+
+        let (mut app, player) = input_app(&[KeyCode::KeyD, KeyCode::Space]);
+        app.update();
+        let buffer = app.world().get::<Player>(player).unwrap().roll_buffer;
+        assert_eq!(buffer, 0.0, "Roll tuşu basılmadan istek yazılmamalı, çıkan {}", buffer);
+    }
+
+    #[test]
+    fn test_roll_input_facing_remembers_last_direction() {
+        let (mut app, player) = input_app(&[]);
+        let facing = |app: &App| app.world().get::<Player>(player).unwrap().facing;
+
+        app.update();
+        assert_eq!(facing(&app), 1.0, "Hiç tuşa basılmadan bakış yönü +1 olmalı");
+
+        for (key, dir) in [(KeyCode::KeyA, -1.0), (KeyCode::KeyD, 1.0), (KeyCode::ArrowLeft, -1.0), (KeyCode::ArrowRight, 1.0)] {
+            press(&mut app, key);
+            app.update();
+            assert_eq!(facing(&app), dir, "{:?} basılıyken bakış yönü {} olmalı", key, dir);
+
+            release(&mut app, key);
+            app.update();
+            let state = app.world().get::<Player>(player).unwrap();
+            assert_eq!(state.move_dir, 0.0, "{:?} bırakılınca move_dir sıfırlanmalı", key);
+            assert_eq!(state.facing, dir, "{:?} bırakılınca bakış yönü {} kalmalı, çıkan {}", key, dir, state.facing);
+        }
+    }
+
+    #[test]
+    fn test_roll_body_sprite_follows_hitbox() {
+        let mut app = App::new();
+        app.add_systems(Update, sync_player_body);
+        let player = app.world_mut().spawn((Player { half_size: R, ..default() }, Transform::default())).id();
+        let body = app.world_mut().spawn((PlayerBody, Transform::default(), ChildOf(player))).id();
+
+        for half in [R, H] {
+            app.world_mut().get_mut::<Player>(player).unwrap().half_size = half;
+            app.update();
+            let t = app.world().get::<Transform>(body).unwrap();
+            let height = PLAYER_BODY_SIZE.y * t.scale.y;
+            let bottom = t.translation.y - height / 2.0;
+            assert!((bottom + half.y).abs() < 1e-3, "Gövdenin tabanı kutunun tabanında (y = {}) olmalı, çıkan {}", -half.y, bottom);
+            assert!(
+                (height - PLAYER_BODY_SIZE.y * half.y / H.y).abs() < 1e-3,
+                "Gövde kutuyla aynı oranda kısalmalı: beklenen {}, çıkan {}", PLAYER_BODY_SIZE.y * half.y / H.y, height
+            );
+        }
+        let standing = *app.world().get::<Transform>(body).unwrap();
+        assert_eq!(standing.scale, Vec3::ONE, "Ayaktayken gövde ölçeklenmemeli");
+        assert!(
+            (standing.translation.y - (PLAYER_BODY_SIZE.y / 2.0 - PLAYER_HALF_SIZE.y)).abs() < 1e-4,
+            "Ayaktayken gövde init_player'daki konumunda olmalı, çıkan {}", standing.translation.y
+        );
+    }
+
+    #[test]
+    fn test_roll_dead_end_tunnel_can_be_escaped_by_reversing() {
+        // Alçak tünel x = 40..104, sonunda duvar (sol yüzü x = 104). Tavan duvarın üstünü de kapatır.
+        let tunnel_left = 40.0;
+        let wall_left = tunnel_left + 4.0 * TILE;
+        let mut app = roll_app();
+        spawn_floor(&mut app, -20, 20, 0.0);
+        spawn_low_ceiling(&mut app, tunnel_left, 5);
+        for row in 1..=2 {
+            spawn_wall(&mut app, wall_left + TILE / 2.0, row as f32 * TILE);
+        }
+        let player = spawn_roller(&mut app, tunnel_left - H.x - 2.0);
+        press(&mut app, KeyCode::ShiftLeft);
+
+        // Süre dolmadan ters yöne kısa bir dokunuş: yön kilitli, facing sola döner ama roll sağa sürer.
+        let mut samples = Vec::new();
+        for i in 0..80 {
+            if i == 3 {
+                press(&mut app, KeyCode::KeyA);
+            }
+            if i == 5 {
+                release(&mut app, KeyCode::KeyA);
+            }
+            samples.push(roll_step(&mut app, player));
+        }
+        let stuck_x = wall_left - R.x;
+        let stuck = samples.last().unwrap();
+        assert!(stuck.rolling, "Çıkmaz tünelde ayağa kalkılamaz: oyuncu yuvarlanmaya devam etmeli");
+        assert!(
+            (stuck.x - stuck_x).abs() < 0.1,
+            "Tuş basılı değilken oyuncu duvara dayalı kalmalı: beklenen x ~ {}, çıkan {:.2}", stuck_x, stuck.x
+        );
+
+        // İlk yön basılıyken de bir şey değişmez.
+        press(&mut app, KeyCode::KeyD);
+        let pushing = *roll_run(&mut app, player, 20).last().unwrap();
+        assert!(
+            pushing.rolling && (pushing.x - stuck_x).abs() < 0.1,
+            "Duvara doğru basarken oyuncu dayalı kalmalı: beklenen x ~ {}, çıkan {:.2}", stuck_x, pushing.x
+        );
+
+        // Ters yön: uzayan roll döner, tünelden çıkar, yer bulduğu ilk adımda ayağa kalkar.
+        release(&mut app, KeyCode::KeyD);
+        press(&mut app, KeyCode::KeyA);
+        let mut prev_x = pushing.x;
+        let mut stood = None;
+        for i in 0..60 {
+            let s = roll_step(&mut app, player);
+            if !s.rolling {
+                stood = Some(s);
+                break;
+            }
+            assert!(
+                (s.x - prev_x + ROLL_STEP).abs() < 1e-3,
+                "Geri dönüş adımı {}: sola roll hızıyla gidilmeli: beklenen {:.3} px, çıkan {:.3} px", i, -ROLL_STEP, s.x - prev_x
+            );
+            assert_eq!(s.half, R, "Geri dönüş adımı {}: tünelin içinde kutu küçük kalmalı, çıkan {:?}", i, s.half);
+            prev_x = s.x;
+        }
+        let stood = stood.expect("Ters yöne basınca oyuncu tünelden çıkıp ayağa kalkmalı (60 adımda kalkmadı)");
+        assert_eq!(stood.half, H, "Tünelden çıkınca kutu geri dönmeli, çıkan {:?}", stood.half);
+        assert!(
+            stood.x + H.x <= tunnel_left + 0.2,
+            "Oyuncu tünelin dışında ayağa kalkmalı: ön yüz x = {:.2}, tünel ağzı x = {}", stood.x + H.x, tunnel_left
+        );
+        assert!(
+            stood.x + H.x >= tunnel_left - ROLL_STEP - 2.0,
+            "Oyuncu yer bulduğu ilk adımda ayağa kalkmalı: ön yüz x = {:.2}, tünel ağzı x = {}", stood.x + H.x, tunnel_left
+        );
+        assert!((stood.feet - FLOOR_TOP).abs() < 0.05, "Ayaklar zeminde kalmalı, çıkan {:.3}", stood.feet);
+    }
+
+    // Düz zeminde yuvarlanır; `jump_at` adımında Space'e basar. (yuvarlanırken en yüksek ayak, sonrasında en yüksek ayak) döner.
+    fn roll_with_jump_press(jump_at: usize) -> (f32, f32) {
+        let mut app = roll_app();
+        spawn_floor(&mut app, -20, 20, 0.0);
+        let player = spawn_roller(&mut app, 0.0);
+        press(&mut app, KeyCode::ShiftLeft);
+        let mut during = 0.0;
+        let mut after = 0.0;
+        for i in 0..70 {
+            if i == jump_at {
+                press(&mut app, KeyCode::Space);
+            }
+            let s = roll_step(&mut app, player);
+            let rise = s.feet - FLOOR_TOP;
+            if s.rolling { during = f32::max(during, rise) } else { after = f32::max(after, rise) }
+        }
+        (during, after)
+    }
+
+    #[test]
+    fn test_roll_jump_buffered_at_the_end_fires_on_stand_up() {
+        // Roll 23 adım sürer; zıplama isteği 0.15 sn (9.6 adım) yaşar.
+        // Adım 20'de basılan zıplama ayağa kalkınca çalışır (roll -> zıplama zinciri).
+        let (during, after) = roll_with_jump_press(20);
+        assert!(during < 0.05, "Yuvarlanırken zıplama başlamamalı, ayaklar {:.2} px yükseldi", during);
+        assert!(after > 2.0 * TILE, "Roll sonunda bekleyen zıplama ayağa kalkınca çalışmalı, yükseklik {:.2} px", after);
+
+        // Kontrol: adım 2'de basılan zıplamanın isteği roll bitmeden ölür.
+        let (during, after) = roll_with_jump_press(2);
+        assert!(during < 0.05, "Yuvarlanırken zıplama başlamamalı, ayaklar {:.2} px yükseldi", during);
+        assert!(after < 0.05, "Roll başında basılan zıplama sonradan çalışmamalı, yükseklik {:.2} px", after);
+    }
+
+    // Gerçek PlayerPlugin: zincirin sırası burada sınanır. Oyuncu, MovementWorld taşıyan
+    // dünya entity'sinin çocuğu (players_adopted_by_world geçsin). Tuşlar 3 FixedUpdate adımı basılı kalır.
+    fn plugin_roll(keys: &[KeyCode]) -> RollSample {
+        let mut app = App::new();
+        let mut time = Time::<Fixed>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(FIXED_DT));
+        app.insert_resource(time);
+        app.insert_resource(ButtonInput::<KeyCode>::default());
+        app.add_plugins(PlayerPlugin);
+        spawn_floor(&mut app, -20, 20, 0.0);
+        let world = app.world_mut().spawn((Transform::default(), MovementWorld)).id();
+        let player = app.world_mut().spawn((
+            Player { is_grounded: true, ..default() },
+            Transform::from_xyz(0.0, FLOOR_TOP + H.y, 0.0),
+            GlobalTransform::default(),
+            ChildOf(world),
+        )).id();
+        for key in keys {
+            press(&mut app, *key);
+        }
+        for _ in 0..3 {
+            app.world_mut().run_schedule(FixedUpdate);
+        }
+        roll_sample(&app, player)
+    }
+
+    #[test]
+    fn test_roll_plugin_runs_player_roll_between_input_and_gravity() {
+        let s = plugin_roll(&[KeyCode::ShiftLeft]);
+
+        assert!(s.rolling, "player_roll zincire player_input'tan sonra, player_gravity_and_jump'tan önce eklenmeli (roll hiç başlamadı)");
+        assert!(
+            (s.x - 3.0 * ROLL_STEP).abs() < 1e-3,
+            "player_roll zincire player_input'tan sonra, player_gravity_and_jump'tan önce eklenmeli: 3 adımda {:.3} px gidilmeli, çıkan {:.3} px",
+            3.0 * ROLL_STEP, s.x
+        );
+    }
+
+    #[test]
+    fn test_roll_plugin_roll_beats_jump_pressed_on_the_same_step() {
+        // Sıra yanlışsa (roll, yerçekiminden sonra) aynı adımdaki zıplama önce çalışır ve roll hiç başlamaz.
+        let s = plugin_roll(&[KeyCode::ShiftLeft, KeyCode::Space]);
+
+        assert!(s.rolling, "player_roll, player_gravity_and_jump'tan önce koşmalı: aynı adımda basılan zıplama roll'u engelledi");
+        assert!(
+            (s.feet - FLOOR_TOP).abs() < 0.05,
+            "player_roll, player_gravity_and_jump'tan önce koşmalı: yuvarlanırken ayaklar zeminde (y = {}) kalmalı, çıkan {:.3}", FLOOR_TOP, s.feet
+        );
+        assert!(
+            (s.x - 3.0 * ROLL_STEP).abs() < 1e-3,
+            "Roll + zıplama aynı adımda: 3 adımda {:.3} px yuvarlanılmalı, çıkan {:.3} px", 3.0 * ROLL_STEP, s.x
+        );
+    }
+
+    // Echo'ya bildirilecek ölçüm: cargo test roll_measurement -- --nocapture
+    #[test]
+    fn test_roll_measurement_report() {
+        let roll = roll_on_flat_ground(&[], 1.0);
+        println!(
+            "ÖLÇÜM | roll: {:.2} px ({:.2} tile) | süre: {:.3} sn",
+            roll.travelled(), roll.travelled() / TILE, roll.duration()
+        );
+        assert!(roll.rolling_steps() > 0, "Ölçüm için yuvarlanma başlamalı");
+    }
+
+    // Layer'ın çocuğu olan (henüz evlat edinilmemiş) oyuncuda fizik beklemeli.
+    #[test]
+    fn test_spawn_physics_waits_until_player_is_adopted_by_world() {
+        let mut gated = App::new();
+        let mut time = Time::<Fixed>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(FIXED_DT));
+        gated.insert_resource(time);
+        gated.add_systems(
+            Update,
+            (player_gravity_and_jump, player_physics_sweep).chain().run_if(players_adopted_by_world),
+        );
+
+        let layer = gated.world_mut().spawn(Transform::default()).id();
+        let world = gated.world_mut().spawn((Transform::default(), MovementWorld)).id();
+        let player = gated.world_mut().spawn((
+            Player::default(),
+            Transform::from_xyz(0.0, 100.0, 0.0),
+            GlobalTransform::default(),
+            ChildOf(layer),
+        )).id();
+
+        gated.update();
+        gated.update();
+        let y = gated.world().get::<Transform>(player).unwrap().translation.y;
+        assert_eq!(y, 100.0, "Evlat edinilmeden önce oyuncu düşmemeli");
+
+        gated.world_mut().entity_mut(player).insert(ChildOf(world));
+        gated.update();
+        let y = gated.world().get::<Transform>(player).unwrap().translation.y;
+        assert!(y < 100.0, "Evlat edinildikten sonra yerçekimi çalışmalı, y = {}", y);
+    }
+
+    #[test]
+    fn test_physics_two_steps_without_propagation_do_not_penetrate_wall() {
+        let mut app = physics_app();
+        // Duvar sol kenarı x = 18. Oyuncu sağ kenarı x = 16 -> 2 px boşluk.
+        spawn_wall(&mut app, 26.0, 0.0);
+
+        let player = app.world_mut().spawn((
+            Player { velocity: Vec2::new(96.0, 0.0), half_size: Vec2::new(16.0, 32.0), ..default() }, // adım başı 1.5 px
+            Transform::from_xyz(0.0, 0.0, 0.0),
+            GlobalTransform::from_xyz(0.0, 0.0, 0.0),
+        )).id();
+
+        app.update(); // 1. adım: 1.5 px ilerler
+        app.update(); // 2. adım: kalan 0.5 px'te duvara dayanır
+
+        let x = app.world().get::<Transform>(player).unwrap().translation.x;
+        let vel = app.world().get::<Player>(player).unwrap().velocity;
+
+        assert!(x > 1.5, "İkinci adım da ilerlemeli, x = {}", x);
+        assert!(x + 16.0 <= 18.0, "Oyuncu duvarın içine girdi: sağ kenar = {}", x + 16.0);
+        assert_eq!(vel.x, 0.0, "Duvara dayanınca yatay hız sıfırlanmalı");
+    }
+
+    #[test]
+    fn test_physics_uses_transform_when_global_transform_is_stale() {
+        let mut app = physics_app();
+        // Zemin üst kenarı y = 8. Oyuncu alt kenarı y = 9 -> 1 px boşluk.
+        spawn_wall(&mut app, 0.0, 0.0);
+
+        let player = app.world_mut().spawn((
+            Player { velocity: Vec2::new(0.0, -96.0), half_size: Vec2::new(16.0, 32.0), ..default() },
+            Transform::from_xyz(0.0, 41.0, 0.0),
+            // Bayat: fizik buna bakarsa zemini hiç görmez.
+            GlobalTransform::from_xyz(0.0, 500.0, 0.0),
+        )).id();
+
+        app.update();
+
+        let y = app.world().get::<Transform>(player).unwrap().translation.y;
+        let state = app.world().get::<Player>(player).unwrap();
+
+        assert!(state.is_grounded, "Oyuncu Transform'daki konumuna göre zemine inmeli");
+        assert_eq!(state.velocity.y, 0.0, "İnişte dikey hız sıfırlanmalı");
+        assert!((y - 40.0).abs() < 0.05, "Oyuncu zeminin üstünde durmalı (y ~ 40), y = {}", y);
+    }
+
+    #[test]
+    fn test_sweep_wall_collision_stops_fall() {
+        let pos = Vec2::new(0.0, 50.0);
+        let half_size = Vec2::new(16.0, 32.0);
+        let delta = Vec2::new(0.0, -50.0); // Falling down fast
+        
+        let wall = Rect::from_center_size(Vec2::new(0.0, -16.0), Vec2::new(16.0, 16.0));
+        let get_walls = || std::iter::once(wall);
+        let get_platforms = || std::iter::empty::<Rect>();
+        
+        let (new_pos, new_vel, is_grounded) = sweep_aabb(pos, delta, half_size, 1.0, &get_walls, &get_platforms);
+        
+        assert!(is_grounded, "Player should be grounded upon hitting wall from above.");
+        assert_eq!(new_vel.y, 0.0, "Velocity should reset to 0.");
+        assert!(new_pos.y >= 24.0, "Player should be pushed above the wall.");
+    }
+    
+    #[test]
+    fn test_ceiling_collision() {
+        let pos = Vec2::new(0.0, 0.0);
+        let half_size = Vec2::new(16.0, 32.0);
+        let delta = Vec2::new(0.0, 50.0); // Jumping up fast
+        
+        let wall = Rect::from_center_size(Vec2::new(0.0, 48.0), Vec2::new(16.0, 16.0));
+        let get_walls = || std::iter::once(wall);
+        
+        let (new_pos, new_vel, is_grounded) = sweep_aabb(pos, delta, half_size, 1.0, &get_walls, || std::iter::empty::<Rect>());
+        
+        assert!(!is_grounded, "Player should not be grounded when hitting a ceiling.");
+        assert_eq!(new_vel.y, 0.0, "Velocity should reset to 0 on ceiling impact.");
+        assert!(new_pos.y <= 8.0, "Player should be positioned right below the ceiling.");
+    }
+    
+    #[test]
+    fn test_platform_one_way_pass_through_and_land() {
+        let pos = Vec2::new(0.0, -50.0);
+        let half_size = Vec2::new(16.0, 32.0);
+        let platform = Rect::from_center_size(Vec2::new(0.0, 0.0), Vec2::new(16.0, 16.0));
+        
+        // Zıplarken (dy > 0)
+        let dy_up = Vec2::new(0.0, 100.0);
+        let (_new_pos, new_vel, is_grounded) = sweep_aabb(pos, dy_up, half_size, 1.0, || std::iter::empty::<Rect>(), || std::iter::once(platform));
+        assert!(!is_grounded, "Should not land while going up.");
+        assert_eq!(new_vel.y, 100.0, "Velocity should remain intact.");
+        
+        // Yukarıdan aşağı düşerken
+        let pos_high = Vec2::new(0.0, 50.0);
+        let dy_down = Vec2::new(0.0, -50.0);
+        
+        let (_new_pos_down, new_vel_down, is_grounded_down) = sweep_aabb(pos_high, dy_down, half_size, 1.0, || std::iter::empty::<Rect>(), || std::iter::once(platform));
+        assert!(is_grounded_down, "Player should land on the platform.");
+        assert_eq!(new_vel_down.y, 0.0, "Velocity should stop on platform.");
+    }
+
+    #[test]
+    fn test_resolve_overlap_pushes_player_up_when_partially_inside_floor() {
+        let half_size = Vec2::new(16.0, 32.0);
+        // Floor at center (0, 0), size (32, 16) -> top of floor is at y = 8.0
+        let floor = Rect::from_center_size(Vec2::new(0.0, 0.0), Vec2::new(32.0, 16.0));
+        // Player penetrated 4 pixels into floor: bottom at 4.0 instead of 8.0 -> pos.y = 4.0 + 32.0 = 36.0
+        let pos = Vec2::new(0.0, 36.0);
+
+        let (resolved_pos, pushed_up) = resolve_overlaps(pos, half_size, std::iter::once(floor));
+
+        assert!(pushed_up, "Should be pushed up and marked as grounded");
+        assert!(
+            (resolved_pos.y - 40.0).abs() < 1e-4,
+            "Player y should be pushed up to 40.0, got {}",
+            resolved_pos.y
+        );
+        assert!(
+            (resolved_pos.x - 0.0).abs() < 1e-4,
+            "Player x should remain unchanged, got {}",
+            resolved_pos.x
+        );
+    }
+
+    #[test]
+    fn test_resolve_overlap_pushes_player_horizontally_when_partially_inside_wall() {
+        let half_size = Vec2::new(16.0, 32.0);
+        // Wall at center (21, 40), size (16, 64) -> left edge at x = 13.0
+        let wall = Rect::from_center_size(Vec2::new(21.0, 40.0), Vec2::new(16.0, 64.0));
+        // Player center at (0, 40) -> right edge at x = 16.0 (3 pixels penetrated into wall)
+        // Overlap X = 3.0, Overlap Y = 64.0 -> minimum overlap axis is X
+        let pos = Vec2::new(0.0, 40.0);
+
+        let (resolved_pos, pushed_up) = resolve_overlaps(pos, half_size, std::iter::once(wall));
+
+        assert!(!pushed_up, "Should not be pushed up when resolving horizontal wall overlap");
+        assert!(
+            (resolved_pos.x - (-3.0)).abs() < 1e-4,
+            "Player x should be pushed left to -3.0, got {}",
+            resolved_pos.x
+        );
+        assert!(
+            (resolved_pos.y - 40.0).abs() < 1e-4,
+            "Player y should remain unchanged, got {}",
+            resolved_pos.y
+        );
+    }
+
+    #[test]
+    fn test_resolve_overlap_no_change_when_not_colliding() {
+        let half_size = Vec2::new(16.0, 32.0);
+        let floor = Rect::from_center_size(Vec2::new(0.0, 0.0), Vec2::new(32.0, 16.0));
+        // Player positioned well above the floor
+        let pos = Vec2::new(0.0, 50.0);
+
+        let (resolved_pos, pushed_up) = resolve_overlaps(pos, half_size, std::iter::once(floor));
+
+        assert!(!pushed_up, "Should not be pushed up when not colliding");
+        assert_eq!(resolved_pos, pos, "Position should not change when not colliding");
+
+        // Also test when walls iterator is empty
+        let (empty_pos, empty_pushed) = resolve_overlaps(pos, half_size, std::iter::empty::<Rect>());
+        assert!(!empty_pushed, "Should not be pushed up when no walls");
+        assert_eq!(empty_pos, pos, "Position should not change when no walls");
+    }
+}
+
