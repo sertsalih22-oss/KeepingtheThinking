@@ -850,8 +850,23 @@ pub fn player_roll(
         if let Some(mut roll) = player.roll.take() {
             roll.elapsed += dt;
             let time_up = roll.elapsed >= ROLL_TIME;
-
-            let stand = if time_up {
+            // =========================================================================
+            // 🎯 [GÖREV: Roll'u Bozma / İptal Şartı - MUSTAFA'NIN SAHASI]
+            // Girdi: player.move_dir, roll.dir, player.is_grounded, player.jump_buffer, time_up
+            // Kural: Oyuncu roll'u iki komutla bozabilir; komut aynı adımda işlenir.
+            // 1. Ters yön: basılı yön tuşu roll yönünün TERSİ ise (tuş yoksa ya da aynı
+            //    yöndeyse değil).
+            // 2. Zıplama: oyuncu yerdeyken bekleyen zıplama isteği varsa (jump_buffer > 0).
+            //    Havada zıplanamaz, o yüzden havadaki istek roll'u bozmaz.
+            // 3. İkisinden biri varsa, süre dolmamış olsa bile aşağıda ayağa kalkılacak yer
+            //    aranmalı. Yer yoksa (alçak tavan) hiçbir şey değişmez: roll eskisi gibi sürer.
+            // Ayağa kalkma kodu aynen kalır; yalnız `stand`'in hesaplandığı şart genişler.
+            // Doğrulama: cargo test roll_cancel
+            // =========================================================================
+            let wants_reverse = player.move_dir * roll.dir < 0.0;
+            let wants_jump = player.jump_buffer > 0.0 && player.is_grounded;
+            let cancel = wants_jump || wants_reverse;
+            let stand = if time_up || cancel{
                 stand_up_position(
                     transform.translation.truncate(),
                     player.half_size,
@@ -883,6 +898,14 @@ pub fn player_roll(
         player.half_size = ROLL_HALF_SIZE;
         transform.translation.y -= stand_half_size.y - ROLL_HALF_SIZE.y;
         player.roll_buffer = 0.0;
+        // =========================================================================
+        // 🎯 [GÖREV: Roll'u Bozma / Başlangıçta Zıplama İsteği - MUSTAFA'NIN SAHASI]
+        // Girdi: player.jump_buffer
+        // Kural: Roll ile aynı adımda basılan zıplama isteği burada silinmeli. Silinmezse
+        // istek bir sonraki adımda hâlâ canlıdır ve yeni başlayan roll'u hemen bozar.
+        // Doğrulama: cargo test roll_start_clears
+        // =========================================================================
+        player.jump_buffer = 0.0;
         player.velocity.x = dir * ROLL_SPEED;
     }
 }
@@ -1091,7 +1114,9 @@ mod tests {
     }
 
     // Koşarak son anda zıplayan oyuncunun aşabildiği en geniş boşluk (px).
-    fn max_jumpable_gap() -> f32 {
+    // with_ledge: tutunma sistemi de koşar ve oyuncu yön tuşuna basılı tutar; karşı taraf
+    // aşağı doğru dolu bir duvardır (kısa düşen oyuncu yüzüne çarpıp kenarı yakalayabilir).
+    fn max_jumpable_gap(with_ledge: bool) -> f32 {
         let half_size = Player::default().half_size;
         let speed = Player::default().speed;
         let edge = TILE / 2.0; // yakın zeminin sağ kenarı
@@ -1100,11 +1125,17 @@ mod tests {
         for gap_px in 1..=200 {
             let gap = gap_px as f32;
             let mut app = chain_app();
+            if with_ledge {
+                app.add_systems(Update, player_ledge_climb.after(player_physics_sweep));
+            }
             for i in -6..=0 {
                 spawn_wall(&mut app, i as f32 * TILE, 0.0);
             }
             for i in 0..8 {
-                spawn_wall(&mut app, edge + gap + TILE / 2.0 + i as f32 * TILE, 0.0);
+                let rows = if with_ledge { 8 } else { 1 };
+                for row in 0..rows {
+                    spawn_wall(&mut app, edge + gap + TILE / 2.0 + i as f32 * TILE, -(row as f32) * TILE);
+                }
             }
             let player = app
                 .world_mut()
@@ -1124,6 +1155,7 @@ mod tests {
                 let x = app.world().get::<Transform>(player).unwrap().translation.x;
                 let mut state = app.world_mut().get_mut::<Player>(player).unwrap();
                 state.velocity.x = speed;
+                state.move_dir = 1.0;
                 // Bir sonraki adımda ayak zeminden çıkacaksa: son zıplama fırsatı.
                 if !jumped && x - half_size.x + speed * FIXED_DT >= edge {
                     state.jump_buffer = 0.15;
@@ -1133,10 +1165,12 @@ mod tests {
 
                 let pos = app.world().get::<Transform>(player).unwrap().translation;
                 let grounded = app.world().get::<Player>(player).unwrap().is_grounded;
-                if pos.y - half_size.y < FLOOR_TOP - 1.0 {
+                let feet = pos.y - half_size.y;
+                let fall_limit = if with_ledge { LEDGE_MAX_RISE + TILE } else { 1.0 };
+                if feet < FLOOR_TOP - fall_limit {
                     break; // boşluğa düştü
                 }
-                if jumped && grounded && pos.x + half_size.x > edge + gap {
+                if jumped && grounded && feet > FLOOR_TOP - 0.5 && pos.x + half_size.x > edge + gap {
                     best = gap;
                     break;
                 }
@@ -1147,11 +1181,20 @@ mod tests {
 
     #[test]
     fn test_jump_gap_measurement_report() {
-        let gap = max_jumpable_gap();
+        let gap = max_jumpable_gap(false);
+        let gap_with_ledge = max_jumpable_gap(true);
         println!(
-            "ÖLÇÜM | atlanabilen en geniş boşluk: {:.0} px ({:.2} tile)",
+            "ÖLÇÜM | atlanabilen en geniş boşluk: {:.0} px ({:.2} tile) | tutunmayla: {:.0} px ({:.2} tile)",
             gap,
-            gap / TILE
+            gap / TILE,
+            gap_with_ledge,
+            gap_with_ledge / TILE
+        );
+        assert!(
+            gap_with_ledge >= gap,
+            "Tutunma yatay erişimi kısaltmamalı: {} px < {} px",
+            gap_with_ledge,
+            gap
         );
         assert!(
             gap >= TILE,
@@ -2810,43 +2853,122 @@ mod tests {
     }
 
     #[test]
-    fn test_roll_direction_is_locked_and_ignores_walk_input() {
-        let mut app = roll_app();
-        spawn_floor(&mut app, -20, 20, 0.0);
-        let player = spawn_roller(&mut app, 0.0);
-        press(&mut app, KeyCode::KeyD);
-        press(&mut app, KeyCode::ShiftLeft);
+    fn test_roll_cancel_reverse_input_stops_roll_and_walks_back() {
+        for (roll_key, reverse_key, dir) in [
+            (KeyCode::KeyD, KeyCode::KeyA, 1.0),
+            (KeyCode::KeyA, KeyCode::KeyD, -1.0),
+        ] {
+            let mut app = roll_app();
+            spawn_floor(&mut app, -20, 20, 0.0);
+            let player = spawn_roller(&mut app, 0.0);
+            press(&mut app, roll_key);
+            press(&mut app, KeyCode::ShiftLeft);
+            let before = *roll_run(&mut app, player, 5).last().unwrap();
+            assert!(
+                before.rolling,
+                "Kontrol ({:?}): 5 adım sonra oyuncu hâlâ yuvarlanıyor olmalı",
+                roll_key
+            );
 
-        let mut prev_x = 0.0;
-        let mut rolling_steps = 0;
-        for i in 0..60 {
-            if i == 5 {
-                // Yuvarlanırken ters yöne bas: roll yönünü ve hızını değiştirmemeli.
-                release(&mut app, KeyCode::KeyD);
-                press(&mut app, KeyCode::KeyA);
-            }
+            // Ters yöne bas: aynı adımda roll biter ve oyuncu ters yöne yürür.
+            release(&mut app, roll_key);
+            press(&mut app, reverse_key);
             let s = roll_step(&mut app, player);
-            if s.rolling {
-                rolling_steps += 1;
-                assert!(
-                    (s.x - prev_x - ROLL_STEP).abs() < 1e-3,
-                    "Adım {}: yürüme girdisi roll hızını değiştirmemeli: beklenen {:.3} px, çıkan {:.3} px",
-                    i,
-                    ROLL_STEP,
-                    s.x - prev_x
-                );
-            }
-            prev_x = s.x;
+            let walk_step = Player::default().speed * FIXED_DT;
+
+            assert!(
+                !s.rolling,
+                "{:?} yönünde yuvarlanırken {:?} basılınca roll aynı adımda bozulmalı",
+                roll_key, reverse_key
+            );
+            assert_eq!(
+                s.half, H,
+                "Bozulan roll ayaktaki kutuyu geri vermeli, çıkan {:?}",
+                s.half
+            );
+            assert!(
+                (s.feet - FLOOR_TOP).abs() < 0.05,
+                "Bozulan roll'da ayaklar zeminde kalmalı, ayak y = {:.3}",
+                s.feet
+            );
+            assert!(
+                (s.x - before.x + dir * walk_step).abs() < 1e-3,
+                "Roll bozulduğu adımda oyuncu ters yöne yürümeli: beklenen {:.3} px, çıkan {:.3} px",
+                -dir * walk_step,
+                s.x - before.x
+            );
+            assert!(
+                (s.cooldown - ROLL_COOLDOWN).abs() < 1e-6,
+                "Bozulan roll da bekleme süresini başlatmalı: beklenen {}, çıkan {}",
+                ROLL_COOLDOWN,
+                s.cooldown
+            );
         }
+    }
+
+    #[test]
+    fn test_roll_cancel_same_direction_or_no_input_does_not_cancel() {
+        let plain = roll_on_flat_ground(&[], 1.0);
+        let held = roll_on_flat_ground(&[KeyCode::KeyD], 1.0);
+
         assert!(
-            rolling_steps > 5,
-            "Yuvarlanma ters tuşa basılınca kesilmemeli, süren adım = {}",
-            rolling_steps
+            (plain.duration() - ROLL_TIME).abs() <= ROLL_TIME_TOLERANCE,
+            "Tuş basılı değilken roll tam süresini doldurmalı: beklenen {} sn, çıkan {:.4} sn",
+            ROLL_TIME,
+            plain.duration()
+        );
+        assert_eq!(
+            held.rolling_steps(),
+            plain.rolling_steps(),
+            "Roll yönündeki tuş roll'u bozmamalı: beklenen {} adım, çıkan {}",
+            plain.rolling_steps(),
+            held.rolling_steps()
         );
     }
 
     #[test]
-    fn test_roll_pressing_roll_or_jump_mid_roll_changes_nothing() {
+    fn test_roll_cancel_is_ignored_when_there_is_no_room_to_stand() {
+        // Alçak tünelin içinde ayağa kalkılamaz: ters tuş da zıplama da roll'u bozmaz,
+        // süre dolmadan yön kilitli kalır.
+        for key in [KeyCode::KeyA, KeyCode::Space] {
+            let tunnel_left = 40.0;
+            let mut app = roll_app();
+            spawn_floor(&mut app, -20, 40, 0.0);
+            spawn_low_ceiling(&mut app, tunnel_left, 12);
+            let player = spawn_roller(&mut app, tunnel_left - H.x - 2.0);
+            press(&mut app, KeyCode::ShiftLeft);
+            let mut prev = *roll_run(&mut app, player, 8).last().unwrap();
+
+            press(&mut app, key);
+            for i in 0..8 {
+                let s = roll_step(&mut app, player);
+                assert!(
+                    s.rolling,
+                    "{:?}, adım {}: tavan alçakken roll bozulmamalı",
+                    key, i
+                );
+                assert!(
+                    (s.x - prev.x - ROLL_STEP).abs() < 1e-3,
+                    "{:?}, adım {}: roll aynı yönde ve hızda sürmeli: beklenen {:.3} px, çıkan {:.3} px",
+                    key,
+                    i,
+                    ROLL_STEP,
+                    s.x - prev.x
+                );
+                assert!(
+                    (s.feet - FLOOR_TOP).abs() < 0.05,
+                    "{:?}, adım {}: ayaklar zeminde kalmalı, ayak y = {:.3}",
+                    key,
+                    i,
+                    s.feet
+                );
+                prev = s;
+            }
+        }
+    }
+
+    #[test]
+    fn test_roll_pressing_roll_again_mid_roll_changes_nothing() {
         let plain = roll_on_flat_ground(&[], 1.0);
 
         let mut app = roll_app();
@@ -2858,7 +2980,6 @@ mod tests {
             if i == 5 {
                 release(&mut app, KeyCode::ShiftLeft);
                 press(&mut app, KeyCode::ShiftLeft);
-                press(&mut app, KeyCode::Space);
             }
             samples.push(roll_step(&mut app, player));
         }
@@ -2883,7 +3004,7 @@ mod tests {
         for (i, s) in pressed.samples.iter().enumerate() {
             assert!(
                 (s.feet - FLOOR_TOP).abs() < 0.05,
-                "Adım {}: yuvarlanırken zıplama/yeniden roll ayakları zeminden ayırmamalı, ayak y = {:.3}",
+                "Adım {}: yuvarlanırken yeniden roll ayakları zeminden ayırmamalı, ayak y = {:.3}",
                 i,
                 s.feet
             );
@@ -3479,56 +3600,107 @@ mod tests {
     }
 
     // Düz zeminde yuvarlanır; `jump_at` adımında Space'e basar. (yuvarlanırken en yüksek ayak, sonrasında en yüksek ayak) döner.
-    fn roll_with_jump_press(jump_at: usize) -> (f32, f32) {
+    #[test]
+    fn test_roll_cancel_jump_fires_on_the_press_step() {
+        // Roll 23 adım sürer; zıplama hangi adımda basılırsa basılsın anında işlenir.
+        for jump_at in [2usize, 12, 20] {
+            let mut app = roll_app();
+            spawn_floor(&mut app, -20, 20, 0.0);
+            let player = spawn_roller(&mut app, 0.0);
+            press(&mut app, KeyCode::ShiftLeft);
+            let before = *roll_run(&mut app, player, jump_at).last().unwrap();
+            assert!(
+                before.rolling,
+                "Kontrol: {} adım sonra oyuncu hâlâ yuvarlanıyor olmalı",
+                jump_at
+            );
+
+            press(&mut app, KeyCode::Space);
+            let s = roll_step(&mut app, player);
+            assert!(
+                !s.rolling,
+                "Adım {}: zıplama basılınca roll aynı adımda bozulmalı",
+                jump_at
+            );
+            assert_eq!(
+                s.half, H,
+                "Adım {}: bozulan roll ayaktaki kutuyu geri vermeli, çıkan {:?}",
+                jump_at, s.half
+            );
+            assert!(
+                s.feet - FLOOR_TOP > 1.0,
+                "Adım {}: zıplama aynı adımda başlamalı, ayaklar {:.3} px yükseldi",
+                jump_at,
+                s.feet - FLOOR_TOP
+            );
+
+            let apex = roll_run(&mut app, player, 40)
+                .iter()
+                .map(|s| s.feet - FLOOR_TOP)
+                .fold(0.0, f32::max);
+            assert!(
+                apex >= JUMP_APEX_MIN,
+                "Adım {}: roll'u bozan zıplama tam zıplama olmalı, tepe {:.2} px",
+                jump_at,
+                apex
+            );
+        }
+    }
+
+    #[test]
+    fn test_roll_cancel_jump_is_ignored_in_the_air() {
+        // Üst zeminin sağ kenarı x = 40; alt zemin 4 tile aşağıda.
+        let mut app = roll_app();
+        spawn_floor(&mut app, -8, 2, 0.0);
+        spawn_floor(&mut app, 0, 30, -4.0 * TILE);
+        let player = spawn_roller(&mut app, 10.0);
+        press(&mut app, KeyCode::ShiftLeft);
+
+        let mut s = roll_step(&mut app, player);
+        let mut steps = 1;
+        while s.grounded {
+            s = roll_step(&mut app, player);
+            steps += 1;
+            assert!(steps < 40, "Kontrol: oyuncu yuvarlanarak kenardan çıkmalı");
+        }
+        assert!(s.rolling, "Kontrol: havaya çıkarken roll sürüyor olmalı");
+
+        press(&mut app, KeyCode::Space);
+        let next = roll_step(&mut app, player);
+        assert!(
+            next.rolling,
+            "Havada basılan zıplama roll'u bozmamalı (yerde değilken zıplanamaz)"
+        );
+        assert_eq!(
+            next.half, R,
+            "Havada roll sürerken kutu küçük kalmalı, çıkan {:?}",
+            next.half
+        );
+    }
+
+    #[test]
+    fn test_roll_start_clears_jump_pressed_on_the_same_step() {
+        // Shift + Space aynı adımda: roll kazanır. Bekleyen zıplama isteği silinmezse
+        // bir sonraki adımda roll'u bozar.
         let mut app = roll_app();
         spawn_floor(&mut app, -20, 20, 0.0);
         let player = spawn_roller(&mut app, 0.0);
         press(&mut app, KeyCode::ShiftLeft);
-        let mut during = 0.0;
-        let mut after = 0.0;
-        for i in 0..70 {
-            if i == jump_at {
-                press(&mut app, KeyCode::Space);
-            }
-            let s = roll_step(&mut app, player);
-            let rise = s.feet - FLOOR_TOP;
-            if s.rolling {
-                during = f32::max(during, rise)
-            } else {
-                after = f32::max(after, rise)
-            }
+        press(&mut app, KeyCode::Space);
+
+        for (i, s) in roll_run(&mut app, player, 10).iter().enumerate() {
+            assert!(
+                s.rolling,
+                "Adım {}: roll ile aynı adımda basılan zıplama roll'u bozmamalı",
+                i
+            );
+            assert!(
+                (s.feet - FLOOR_TOP).abs() < 0.05,
+                "Adım {}: ayaklar zeminde kalmalı, ayak y = {:.3}",
+                i,
+                s.feet
+            );
         }
-        (during, after)
-    }
-
-    #[test]
-    fn test_roll_jump_buffered_at_the_end_fires_on_stand_up() {
-        // Roll 23 adım sürer; zıplama isteği 0.15 sn (9.6 adım) yaşar.
-        // Adım 20'de basılan zıplama ayağa kalkınca çalışır (roll -> zıplama zinciri).
-        let (during, after) = roll_with_jump_press(20);
-        assert!(
-            during < 0.05,
-            "Yuvarlanırken zıplama başlamamalı, ayaklar {:.2} px yükseldi",
-            during
-        );
-        assert!(
-            after > 2.0 * TILE,
-            "Roll sonunda bekleyen zıplama ayağa kalkınca çalışmalı, yükseklik {:.2} px",
-            after
-        );
-
-        // Kontrol: adım 2'de basılan zıplamanın isteği roll bitmeden ölür.
-        let (during, after) = roll_with_jump_press(2);
-        assert!(
-            during < 0.05,
-            "Yuvarlanırken zıplama başlamamalı, ayaklar {:.2} px yükseldi",
-            during
-        );
-        assert!(
-            after < 0.05,
-            "Roll başında basılan zıplama sonradan çalışmamalı, yükseklik {:.2} px",
-            after
-        );
     }
 
     // Gerçek PlayerPlugin: zincirin sırası burada sınanır. Oyuncu, MovementWorld taşıyan
@@ -3562,6 +3734,10 @@ mod tests {
         }
         for _ in 0..3 {
             app.world_mut().run_schedule(FixedUpdate);
+            // InputPlugin'in yaptığı gibi just_pressed'i adım sonunda temizle.
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .clear();
         }
         roll_sample(&app, player)
     }
