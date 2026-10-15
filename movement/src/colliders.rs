@@ -12,6 +12,11 @@ pub struct Wall;
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default, Component)]
 pub struct Platform;
 
+/// Merdiven karosu: yukarı tuşuyla tutunulur. Sütunun en üst karosu,
+/// tırmanmayan oyuncu için tek yönlü platform gibi davranır.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default, Component)]
+pub struct Ladder;
+
 /// Oyuncunun ebeveyni olabilecek dünya kökü. Oyuncu bir entity'nin çocuğuysa
 /// hareket sistemleri, o ebeveyn `MovementWorld` taşıyana kadar bekler; ebeveyni
 /// olmayan oyuncu hemen hareket eder.

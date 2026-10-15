@@ -39,6 +39,13 @@ pub const ROLL_COOLDOWN: f32 = 0.3;
 // Tuşa erken basılırsa isteğin bekletildiği süre (sn).
 pub const ROLL_BUFFER_TIME: f32 = 0.1;
 
+// Merdiven düğmeleri.
+// Tırmanma hızı: 6 tile/sn (yürüme hızıyla aynı; 64 Hz'te adım başına 1.5 px).
+pub const LADDER_CLIMB_SPEED: f32 = 6.0 * TILE;
+// Merdivenin üstünde dururken aşağı basılınca ayakların altında merdiven aranan
+// şeridin kalınlığı (px).
+pub const LADDER_FOOT_REACH: f32 = 2.0;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Roll {
     // -1 sol, +1 sağ. Başlangıçta kilitlenir, yuvarlanırken değişmez.
@@ -80,9 +87,22 @@ impl LedgeClimb {
     }
 }
 
+// find_ladder'ın sonucu: kutunun değdiği merdiven sütunu.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LadderContact {
+    // Sütunun merkez x'i: tırmanan oyuncu buraya hizalanır.
+    pub center_x: f32,
+    // Sütunun kesintisiz devam ettiği en üst karonun üst kenarı (dünya y'si).
+    pub top: f32,
+}
+
+// rect_is_free'nin kutuyu her kenardan daralttığı pay (px): bu kadar yakın duran ya da
+// bu kadar az iç içe geçen iki kutu "çakışmıyor" sayılır.
+pub const CONTACT_SKIN: f32 = 0.1;
+
 // `center` merkezli kutu hiçbir engelle çakışmıyorsa true. Kenar kenara temas çakışma sayılmaz.
 pub fn rect_is_free(center: Vec2, half_size: Vec2, blocking: &[Rect]) -> bool {
-    let probe = Rect::from_center_half_size(center, half_size - Vec2::splat(0.1));
+    let probe = Rect::from_center_half_size(center, half_size - Vec2::splat(CONTACT_SKIN));
     blocking.iter().all(|b| probe.intersect(*b).is_empty())
 }
 
@@ -136,6 +156,71 @@ pub fn find_ledge_target(
         }
     }
     best
+}
+
+// `tile`'ın hemen üstüne oturan merdiven karosu: aynı sütunda, alt kenarı `tile`'ın
+// üst kenarına değen karo. Yoksa None.
+pub fn ladder_tile_above(tile: Rect, ladders: &[Rect]) -> Option<Rect> {
+    ladders.iter().copied().find(|other| {
+        (other.center().x - tile.center().x).abs() < 0.5
+            && (other.min.y - tile.max.y).abs() < 0.5
+    })
+}
+
+pub fn find_ladder(pos: Vec2, half_size: Vec2, ladders: &[Rect]) -> Option<LadderContact> {
+    // =========================================================================
+    // 🎯 [GÖREV: Merdiven / Merdiven Arama - MUSTAFA'NIN SAHASI]
+    // Sıra: 1/8 (merdiven görevlerinin ilki)
+    // Girdi: pos (kutunun merkezi), half_size, ladders (bütün merdiven karoları)
+    // Kural: Kutunun değdiği merdiven sütununu LadderContact olarak döndür.
+    // 1. Aday karo iki şartı birden sağlar:
+    //    a. Sütun: pos.x karonun içinde. Sol kenar dahil, sağ kenar hariç
+    //       (tile.min.x <= pos.x < tile.max.x): yan yana iki sütunun sınırında tek aday çıkar.
+    //    b. Çakışma: kutu karoyla çakışıyor, yani rect_is_free(pos, half_size, &[karo])
+    //       false. Kenar kenara temas (merdivenin üstünde durmak) çakışma değildir.
+    // 2. Aday yoksa None.
+    // 3. Birden fazla aday varsa en üsttekinden (max.y'si en büyük olan) başla.
+    // 4. Sütunun tepesine tırman: ladder_tile_above(karo, ladders) Some döndükçe
+    //    o karoya geç. Arada boşluk varsa boşluğun altında kalırsın.
+    // 5. Vardığın karodan sonucu kur: center_x = karonun merkez x'i, top = karonun max.y'si.
+    // 6. Boyutu parametreden oku: PLAYER_HALF_SIZE sabitini kullanma.
+    // Doğrulama: cargo test ladder_find
+    // =========================================================================
+    let mut best: Option<Rect> = None;
+    for tile in ladders {
+        if pos.x < tile.min.x || pos.x >= tile.max.x {
+            continue;
+        }
+        if rect_is_free(pos, half_size, &[*tile]){
+            continue;
+        }
+        if best.map_or(true, |b| tile.max.y > b.max.y) {
+                best = Some(*tile);
+        }
+    }
+    let mut tile = best?;
+    while let Some(above) = ladder_tile_above(tile,ladders) { tile = above;}
+    Some(LadderContact { center_x: tile.center().x, top: tile.max.y })
+}
+
+pub fn ladder_top_tiles(ladders: &[Rect]) -> Vec<Rect> {
+    // =========================================================================
+    // 🎯 [GÖREV: Merdiven / Tepe Karoları - MUSTAFA'NIN SAHASI]
+    // Sıra: 2/8
+    // Girdi: ladders (bütün merdiven karoları)
+    // Kural: Üstüne basılabilen merdiven karolarını döndür.
+    // 1. Tepe karosu: hemen üstünde başka merdiven karosu OLMAYAN karo
+    //    (ladder_tile_above(karo, ladders) None).
+    // 2. Her sütunun kendi tepesi vardır; ortasında boşluk olan sütunda boşluğun
+    //    altındaki parçanın en üst karosu da tepedir.
+    // 3. Karoları değiştirmeden döndür (aynı Rect). Liste boşsa boş Vec.
+    // Doğrulama: cargo test ladder_top_tiles
+    // =========================================================================
+    ladders
+    .iter()
+    .copied()
+    .filter(|tile| ladder_tile_above(*tile, ladders).is_none())
+    .collect()
 }
 
 pub fn stand_up_position(
@@ -208,6 +293,10 @@ pub struct Player {
     pub roll_cooldown: f32,
     // Son basılan yön: -1 sol, +1 sağ. Yön tuşu bırakılınca move_dir'in aksine sıfırlanmaz.
     pub facing: f32,
+    // Basılı dikey tuş: +1 yukarı, 0 yok, -1 aşağı. move_dir'in dikey karşılığı.
+    pub climb_dir: f32,
+    // true iken oyuncu merdivende: yerçekimi yok, hızını player_ladder yazar.
+    pub on_ladder: bool,
 }
 
 impl Player {
@@ -237,6 +326,8 @@ impl Default for Player {
             roll_buffer: 0.0,
             roll_cooldown: 0.0,
             facing: 1.0,
+            climb_dir: 0.0,
+            on_ladder: false,
             half_size: PLAYER_HALF_SIZE,
         }
     }
@@ -263,6 +354,22 @@ impl Plugin for PlayerPlugin {
             (
                 player_input,
                 // =========================================================================
+                // 🎯 [GÖREV: Merdiven / Zincire Ekleme - MUSTAFA'NIN SAHASI]
+                // Sıra: 8/8 (EN SON)
+                // Girdi: player_ladder sistemi, bu FixedUpdate zinciri
+                // DİKKAT: Bu görevi EN SON yap. player_ladder'ın gövdesi (3/8), find_ladder
+                // (1/8), ladder_top_tiles (2/8) ve dört koruma (4-7/8) bitmeden zincire
+                // eklersen oyun ilk fizik adımında todo!() ile çöker.
+                // Kural: player_ladder'ı tam bu satıra ekle.
+                // 1. player_input'tan SONRA: climb_dir, jump_buffer ve drop_through_timer taze
+                //    olmalı; merdivendeyken player_input'un yazdığı velocity.x'i ezebilmeli.
+                // 2. player_roll'dan ÖNCE: aynı adımda hem tutunma hem roll istenirse merdiven
+                //    kazanmalı (roll başlamadan on_ladder yazılmış olmalı).
+                // 3. player_gravity_and_jump'tan ÖNCE: W / ArrowUp tutunurken zıplama isteği de
+                //    yazar; zıplama çalışmadan önce tutunma o isteği silmeli.
+                // Doğrulama: cargo test ladder_plugin
+                // =========================================================================
+                // =========================================================================
                 // 🎯 [GÖREV: Yuvarlanma / Zincire Ekleme - MUSTAFA'NIN SAHASI]
                 // Girdi: player_roll sistemi, bu FixedUpdate zinciri
                 // Kural: player_roll'u tam bu satıra ekle.
@@ -272,6 +379,7 @@ impl Plugin for PlayerPlugin {
                 //    bastırmalı, player_physics_sweep oyuncuyu roll hızıyla taşımalı.
                 // Doğrulama: cargo test roll_plugin
                 // =========================================================================
+                player_ladder,
                 player_roll,
                 player_gravity_and_jump,
                 player_physics_sweep,
@@ -543,6 +651,15 @@ pub fn player_input(
         if keyboard.just_pressed(KeyCode::ShiftLeft) || keyboard.just_pressed(KeyCode::KeyL) {
             player.roll_buffer = ROLL_BUFFER_TIME;
         }
+        // Dikey niyet (merdiven): yukarı W / ArrowUp, aşağı S / ArrowDown. İkisi birden 0.
+        let mut climb = 0.0;
+        if keyboard.pressed(KeyCode::ArrowUp) || keyboard.pressed(KeyCode::KeyW) {
+            climb += 1.0;
+        }
+        if keyboard.pressed(KeyCode::ArrowDown) || keyboard.pressed(KeyCode::KeyS) {
+            climb -= 1.0;
+        }
+        player.climb_dir = climb;
 
         // =========================================================================
         // 🎯 [GÖREV: Platformdan İnme / Girdi - MUSTAFA'NIN SAHASI]
@@ -584,6 +701,17 @@ pub fn player_gravity_and_jump(
             continue; // tırmanırken konumu player_ledge_climb yönetir
         }
         // =========================================================================
+        // 🎯 [GÖREV: Merdiven / Koruma: Yerçekimi - MUSTAFA'NIN SAHASI]
+        // Sıra: 4/8
+        // Girdi: player.on_ladder
+        // Kural: Oyuncu merdivendeyken bu sistem ona hiç dokunmamalı: yerçekimi yok,
+        // zıplama yok, sayaçlar (jump_buffer, drop_through_timer) azalmaz. Döngünün
+        // kalanını bu oyuncu için atla. Merdivendeki oyuncunun hızını ve zıplama
+        // isteğini player_ladder yönetir.
+        // Doğrulama: cargo test ladder_guard_gravity
+        // =========================================================================
+        if player.on_ladder { continue;} // merdivende hızı player_ladder yönetir.
+        // =========================================================================
         // 🎯 [GÖREV: Platformdan İnme / Sayaç - MUSTAFA'NIN SAHASI]
         // Girdi: player.drop_through_timer, player.is_grounded, dt
         // Kural: Sayaç pozitifse dt kadar azalt. Sayaç hâlâ pozitifse oyuncuyu
@@ -618,6 +746,7 @@ pub fn player_physics_sweep(
     mut query: Query<(&mut Transform, &mut Player)>,
     wall_query: Query<(&GlobalTransform, &crate::colliders::Wall), Without<Player>>,
     platform_query: Query<(&GlobalTransform, &crate::colliders::Platform), Without<Player>>,
+    ladder_query: Query<&GlobalTransform, (With<crate::colliders::Ladder>, Without<Player>)>,
     mut local_printed: Local<bool>,
 ) {
     // =========================================================================
@@ -650,6 +779,12 @@ pub fn player_physics_sweep(
         })
     };
 
+    // Bütün merdiven karoları. Tepe karoları tırmanmayan oyuncu için tek yönlü platformdur.
+    let ladders: Vec<Rect> = ladder_query
+        .iter()
+        .map(|gt| Rect::from_center_size(gt.translation().truncate(), Vec2::splat(TILE)))
+        .collect();
+    let ladders_tops = ladder_top_tiles(&ladders);
     let dt = time.delta_secs();
     for (mut transform, mut player) in &mut query {
         if player.ledge_climb.is_some() {
@@ -665,8 +800,27 @@ pub fn player_physics_sweep(
         // kontrolü (for p in get_platforms()) filtrelenmiş kaynağı kullanmalı.
         // Duvarlara (get_walls) dokunma.
         // =========================================================================
+        // =========================================================================
+        // 🎯 [GÖREV: Merdiven / Koruma: Platform Filtresi - MUSTAFA'NIN SAHASI]
+        // Sıra: 5/8 (önce 2/8: ladder_top_tiles)
+        // Girdi: ladders (yukarıda toplandı), ladder_top_tiles, player.on_ladder,
+        //        get_active_platforms
+        // Kural: get_active_platforms kaynağını genişlet ve daralt.
+        // 1. Merdiven tepeleri de platformdur: ladder_top_tiles(&ladders) sonucunu
+        //    (döngüden önce bir kez hesapla) get_platforms()'un ardına zincirle.
+        //    Tırmanmayan oyuncu merdivenin tepesinde durabilmeli.
+        // 2. Oyuncu merdivendeyken (on_ladder) hiçbir platform ve hiçbir tepe
+        //    görünmemeli: merdiven platform sıralarının içinden geçer.
+        // 3. İnme sayacı (dropping) tepeleri de gizlemeli: filtre, zincirlenmiş
+        //    kaynağın tamamına uygulanır.
+        // Duvarlara (get_walls) dokunma: merdivendeyken duvar çarpışması açık kalır.
+        // Doğrulama: cargo test ladder_guard_platform
+        // =========================================================================
         let dropping = player.drop_through_timer > 0.0;
-        let get_active_platforms = || get_platforms().filter(move |_| !dropping);
+        let climbing = player.on_ladder;
+        let get_active_platforms = || {get_platforms()
+        .chain(ladders_tops.iter().copied())
+        .filter(move |_| !dropping && !climbing)};
         let (new_pos_global, new_vel, mut is_grounded) = sweep_aabb(
             pos_global,
             player.velocity,
@@ -774,7 +928,16 @@ pub fn player_ledge_climb(
             }
             continue;
         }
-        if player.roll.is_some() {
+        // =========================================================================
+        // 🎯 [GÖREV: Merdiven / Koruma: Kenara Tutunma - MUSTAFA'NIN SAHASI]
+        // Sıra: 6/8
+        // Girdi: player.on_ladder
+        // Kural: Merdivendeki oyuncu havadadır ve yön tuşuna basabilir; yanındaki duvarın
+        // kenarına tutunmamalı. Aşağıdaki roll şartını genişlet: yuvarlanırken YA DA
+        // merdivendeyken yeni tutunma başlamaz.
+        // Doğrulama: cargo test ladder_guard_ledge
+        // =========================================================================
+        if player.roll.is_some() || player.on_ladder{ // yuvarlanırken ve merdşvendeyken yeni tutunma başlamaz.
             continue; // yuvarlanırken yeni tutunma başlamaz
         }
         if player.velocity.y > 0.0
@@ -889,7 +1052,17 @@ pub fn player_roll(
             }
             continue;
         }
-        if !player.is_grounded || player.ledge_climb.is_some() || player.roll_cooldown > 0.0 || player.roll_buffer <= 0.0{
+        // =========================================================================
+        // 🎯 [GÖREV: Merdiven / Koruma: Roll - MUSTAFA'NIN SAHASI]
+        // Sıra: 7/8
+        // Girdi: player.on_ladder
+        // Kural: Merdivendeyken roll başlamaz. Merdivenin dibinde ayakları yere değen
+        // oyuncu is_grounded olabilir, o yüzden is_grounded şartı tek başına yetmez:
+        // aşağıdaki "hiçbir şey yapma" şartına on_ladder'ı ekle. Bekleyen istek
+        // (roll_buffer) silinmez, kendi süresinde söner.
+        // Doğrulama: cargo test ladder_guard_roll
+        // =========================================================================
+        if !player.is_grounded || player.ledge_climb.is_some() || player.roll_cooldown > 0.0 || player.roll_buffer <= 0.0 || player.on_ladder{
             continue;
         }
         let dir = if player.move_dir != 0.0 {player.move_dir} else { player.facing};
@@ -907,6 +1080,130 @@ pub fn player_roll(
         // =========================================================================
         player.jump_buffer = 0.0;
         player.velocity.x = dir * ROLL_SPEED;
+    }
+}
+
+pub fn player_ladder(
+    time: Res<Time<Fixed>>,
+    mut query: Query<(&mut Transform, &mut Player)>,
+    ladder_query: Query<&GlobalTransform, (With<crate::colliders::Ladder>, Without<Player>)>,
+    wall_query: Query<&GlobalTransform, (With<crate::colliders::Wall>, Without<Player>)>,
+) {
+    let tile_rect = |gt: &GlobalTransform| {
+        Rect::from_center_size(gt.translation().truncate(), Vec2::splat(TILE))
+    };
+    let ladders: Vec<Rect> = ladder_query.iter().map(tile_rect).collect();
+    // Engel: duvarlar. Platformlar merdivendeki oyuncuyu engellemez.
+    let blocking: Vec<Rect> = wall_query.iter().map(tile_rect).collect();
+
+    let dt = time.delta_secs();
+    for (mut transform, mut player) in &mut query {
+        // =========================================================================
+        // 🎯 [GÖREV: Merdiven / Durum Makinesi - MUSTAFA'NIN SAHASI]
+        // Sıra: 3/8 (önce 1/8: find_ladder)
+        // Girdi: transform, player, dt, ladders, blocking
+        // Ön hazırlık: pos = şimdiki konum, half_size = player.half_size,
+        //    ayak = pos.y - half_size.y.
+        // Kural:
+        // A. Merdivende DEĞİLSE (on_ladder false): tutunmayı dene, sonra her durumda
+        //    bu oyuncu için döngünün kalanını atla (continue).
+        //    A1. Şu durumlarda tutunma yok: yuvarlanıyorsa, kenara tırmanıyorsa, inme
+        //        isteği sürüyorsa (drop_through_timer > 0).
+        //    A2. Yukarı tutunma: climb_dir > 0 ve find_ladder(pos, half_size, &ladders) Some.
+        //        (Aşağı tuşu havada ya da merdivenin dibinde TUTUNDURMAZ.)
+        //    A3. Aşağı tutunma (merdivenin üstünden inme): climb_dir < 0, oyuncu yerde ve
+        //        - ayakların altındaki şeritte merdiven var: find_ladder(şerit merkezi,
+        //          şerit yarı boyutu, &ladders) Some. Şerit merkezi
+        //          (pos.x, ayak - LADDER_FOOT_REACH / 2), yarı boyutu
+        //          (half_size.x, LADDER_FOOT_REACH / 2).
+        //        - oyuncu aşağı sığıyor: rect_is_free(pos - Vec2::Y * LADDER_FOOT_REACH,
+        //          half_size, &blocking).
+        //    A4. A2 ya da A3 tutuyorsa tutun: on_ladder = true, is_grounded = false,
+        //        jump_buffer = 0 (W / ArrowUp zıplama isteği de yazmıştı),
+        //        velocity = (0, climb_dir * LADDER_CLIMB_SPEED). Konuma dokunma.
+        // B. Merdivendeyse beş bırakma şartına (B1, B2, B4, B5, B6) sırayla bak; ilk tutan
+        //    şart merdiveni bıraktırır (on_ladder = false) ve döngünün kalanını atlatır.
+        //    Bırakırken velocity.x'e DOKUNMA (player_input yazdı: oyuncu yürüyerek
+        //    ayrılabilsin).
+        //    B1. Bırakma: drop_through_timer > 0 (aşağı + zıplama) -> velocity.y = 0.
+        //    B2. Atlama: jump_buffer > 0 ve yukarı basılı değil (climb_dir <= 0) ->
+        //        velocity.y = jump_power, jump_buffer = 0, is_grounded = false.
+        //    Ara not (B3, bırakma şartı DEĞİL): B1 ve B2 tutmadıysa, B4'e geçmeden önce
+        //        her adım jump_buffer = 0 yaz. Yukarı basılıyken gelen zıplama isteği
+        //        merdivende yutulur; oyuncu merdivende kalır.
+        //    B4. Merdiven bitti: find_ladder(pos, half_size, &ladders) None -> velocity.y = 0.
+        //        Some ise sonucu `contact` adıyla sakla: B6 ve C2 onu kullanır.
+        //    B5. Zemine varış: climb_dir < 0 ve is_grounded -> velocity.y = 0
+        //        (is_grounded true kalır).
+        //    B6. Tepeye varış: climb_dir > 0 ve
+        //        ayak + LADDER_CLIMB_SPEED * dt >= contact.top - CONTACT_SKIN ->
+        //        transform.translation.y = contact.top + half_size.y, velocity.y = 0,
+        //        is_grounded = true. (CONTACT_SKIN payı: ayaklar tepeye bu kadar
+        //        yaklaşınca find_ladder teması kaybeder; oraya adım atılmadan tepeye çıkılır.)
+        // C. Hiçbiri tutmadıysa tırman:
+        //    C1. velocity = (0, climb_dir * LADDER_CLIMB_SPEED). climb_dir 0 ise oyuncu
+        //        asılı kalır. Konumu sen taşıma: oyuncuyu player_physics_sweep taşır,
+        //        duvar çarpışması açık kalır.
+        //    C2. Sütuna hizala: kutu (contact.center_x, pos.y) noktasında boşsa
+        //        (rect_is_free(.., half_size, &blocking)) transform.translation.x =
+        //        contact.center_x. Boş değilse x'e dokunma.
+        // Seviye kuralı: duvar çarpışması merdivende açık kaldığı için haritada merdiven
+        //    karosunun hemen solunda ve sağında Wall olmamalı (cargo test ladder_level).
+        // Doğrulama: cargo test ladder_state
+        // =========================================================================
+        let pos = transform.translation.truncate();
+        let half_size = player.half_size;
+        let feet = pos.y - half_size.y;
+        if !player.on_ladder {
+            if player.roll.is_some() || player.ledge_climb.is_some() || player.drop_through_timer > 0.0 {
+                continue;
+            }
+            let grap_up = player.climb_dir > 0.0 && find_ladder(pos, half_size, &ladders).is_some();
+            let strip_center = Vec2::new(pos.x, feet- LADDER_FOOT_REACH / 2.0);
+            let strip_half = Vec2::new(half_size.x,LADDER_FOOT_REACH/2.0);
+            let grap_down = player.climb_dir < 0.0 && player.is_grounded && find_ladder(strip_center, strip_half, &ladders).is_some() && rect_is_free(pos- Vec2::Y * LADDER_FOOT_REACH, half_size, &blocking);
+            if grap_up || grap_down {
+                player.on_ladder = true;
+                player.is_grounded = false;
+                player.jump_buffer = 0.0;
+                player.velocity = Vec2::new(0.0, player.climb_dir * LADDER_CLIMB_SPEED);
+            }
+            continue;
+        }
+        if player.drop_through_timer > 0.0 {
+            player.on_ladder = false;
+            player.velocity.y = 0.0;
+            continue;
+        }
+        if player.jump_buffer > 0.0 && player.climb_dir <= 0.0 {
+            player.on_ladder = false;
+            player.velocity.y = player.jump_power;
+            player.jump_buffer = 0.0;
+            player.is_grounded = false;
+            continue;
+        }
+        player.jump_buffer = 0.0;
+        let Some(contact) = find_ladder(pos, half_size, &ladders) else {
+            player.on_ladder = false;
+            player.velocity.y = 0.0;
+            continue;
+        };
+        if player.climb_dir < 0.0 && player.is_grounded {
+            player.on_ladder = false;
+            player.velocity.y = 0.0;
+            continue;
+        }
+        if player.climb_dir > 0.0 && feet + LADDER_CLIMB_SPEED*dt >= contact.top - CONTACT_SKIN{
+            transform.translation.y = contact.top+ half_size.y;
+            player.on_ladder = false;
+            player.velocity.y = 0.0;
+            player.is_grounded = true;
+            continue;
+        }
+        player.velocity = Vec2::new(0.0 , player.climb_dir * LADDER_CLIMB_SPEED);
+        if rect_is_free(Vec2::new(contact.center_x, pos.y), half_size, &blocking) {
+            transform.translation.x = contact.center_x;
+        }
     }
 }
 
@@ -3792,6 +4089,2021 @@ mod tests {
             roll.duration()
         );
         assert!(roll.rolling_steps() > 0, "Ölçüm için yuvarlanma başlamalı");
+    }
+
+    // ---------------------------------------------------------------- Merdiven
+
+    // Merdiven sütununun merkezi x = 0: sütun x -8..8. Satır r'nin karo merkezi y = r * TILE.
+    // Standart sahne: zemin + 1..=8 satırlarında merdiven (alt kenar zeminde, üst kenar LADDER_TOP).
+    const LADDER_X: f32 = 0.0;
+    const LADDER_TOP: f32 = FLOOR_TOP + 8.0 * TILE;
+    // Bir fizik adımında tırmanılan yol (px).
+    const CLIMB_STEP: f32 = LADDER_CLIMB_SPEED * FIXED_DT;
+
+    // `x` merkezli sütunda, verilen satırlardaki merdiven karoları.
+    fn ladder_col(x: f32, rows: &[i32]) -> Vec<Rect> {
+        rows.iter()
+            .map(|row| Rect::from_center_size(Vec2::new(x, *row as f32 * TILE), Vec2::splat(TILE)))
+            .collect()
+    }
+
+    // Ayakları `feet` hizasında duran H boyutlu kutunun merkezi.
+    fn at_feet(x: f32, feet: f32) -> Vec2 {
+        Vec2::new(x, feet + H.y)
+    }
+
+    // ---- ladder_tile_above (tesisat)
+
+    #[test]
+    fn test_ladder_tile_above_finds_the_tile_stacked_on_top() {
+        let ladders = ladder_col(0.0, &[3, 1, 2]);
+
+        assert_eq!(ladder_tile_above(ladders[1], &ladders), Some(ladders[2]));
+        assert_eq!(ladder_tile_above(ladders[2], &ladders), Some(ladders[0]));
+        assert_eq!(
+            ladder_tile_above(ladders[0], &ladders),
+            None,
+            "En üst karonun üstünde karo yok"
+        );
+    }
+
+    #[test]
+    fn test_ladder_tile_above_ignores_gaps_and_other_columns() {
+        let mut ladders = ladder_col(0.0, &[1, 3]);
+        ladders.extend(ladder_col(TILE, &[2]));
+
+        assert_eq!(
+            ladder_tile_above(ladders[0], &ladders),
+            None,
+            "Bir satır boşluk var ve yan sütundaki karo sayılmaz"
+        );
+    }
+
+    // ---- find_ladder
+
+    #[test]
+    fn test_ladder_find_overlapping_column_returns_center_and_top() {
+        let ladders = ladder_col(LADDER_X, &[1, 2, 3, 4, 5]);
+        let top = FLOOR_TOP + 5.0 * TILE;
+
+        let contact = find_ladder(at_feet(3.0, FLOOR_TOP), H, &ladders);
+
+        assert_eq!(
+            contact,
+            Some(LadderContact {
+                center_x: LADDER_X,
+                top
+            }),
+            "Sütunun içinde, karolarla çakışan kutu merdiveni bulmalı"
+        );
+    }
+
+    #[test]
+    fn test_ladder_find_none_when_center_is_outside_the_column() {
+        let ladders = ladder_col(LADDER_X, &[1, 2, 3, 4, 5]);
+
+        // Kutu 1.6 tile genişliğinde: merkez sütunun dışındayken de karoyla çakışır.
+        for x in [9.0, -9.0, 20.0] {
+            assert_eq!(
+                find_ladder(at_feet(x, FLOOR_TOP), H, &ladders),
+                None,
+                "Merkez x = {} sütunun (x -8..8) dışında: kutu çakışsa da merdiven sayılmamalı",
+                x
+            );
+        }
+    }
+
+    #[test]
+    fn test_ladder_find_column_includes_left_edge_excludes_right_edge() {
+        let ladders = ladder_col(LADDER_X, &[1, 2, 3]);
+
+        assert!(
+            find_ladder(at_feet(-8.0, FLOOR_TOP), H, &ladders).is_some(),
+            "Sol kenar (x = -8) sütuna dahil"
+        );
+        assert!(
+            find_ladder(at_feet(8.0, FLOOR_TOP), H, &ladders).is_none(),
+            "Sağ kenar (x = 8) sütuna dahil değil"
+        );
+
+        // Yan yana iki sütunun sınırında yalnızca sağdaki sütun aday olur.
+        let mut two = ladder_col(LADDER_X, &[1, 2, 3]);
+        two.extend(ladder_col(LADDER_X + TILE, &[1, 2, 3, 4]));
+        assert_eq!(
+            find_ladder(at_feet(8.0, FLOOR_TOP), H, &two),
+            Some(LadderContact {
+                center_x: LADDER_X + TILE,
+                top: FLOOR_TOP + 4.0 * TILE
+            }),
+            "x = 8 sınırı sağdaki sütuna (merkez 16) aittir"
+        );
+    }
+
+    #[test]
+    fn test_ladder_find_touching_edges_is_not_a_contact() {
+        let ladders = ladder_col(LADDER_X, &[1, 2, 3, 4, 5]);
+        let top = FLOOR_TOP + 5.0 * TILE;
+
+        // Merdivenin üstünde durmak: ayaklar tam üst kenarda ya da kıl payı yukarıda/aşağıda.
+        for feet in [top, top + 0.01, top - 0.05] {
+            assert_eq!(
+                find_ladder(at_feet(LADDER_X, feet), H, &ladders),
+                None,
+                "Ayak y = {}: üst kenara temas çakışma değil (rect_is_free ölçüsü)",
+                feet
+            );
+        }
+        assert!(
+            find_ladder(at_feet(LADDER_X, top - 0.5), H, &ladders).is_some(),
+            "Ayaklar üst kenarın 0.5 px altında: artık çakışıyor"
+        );
+
+        // Merdivenin altında: kafa alt kenara (y = 8) değiyor.
+        let head_at = |head: f32| Vec2::new(LADDER_X, head - H.y);
+        assert_eq!(
+            find_ladder(head_at(FLOOR_TOP), H, &ladders),
+            None,
+            "Kafa alt kenara değiyor: çakışma değil"
+        );
+        assert!(
+            find_ladder(head_at(FLOOR_TOP + 0.5), H, &ladders).is_some(),
+            "Kafa alt kenarın 0.5 px üstünde: çakışıyor"
+        );
+    }
+
+    #[test]
+    fn test_ladder_find_top_is_the_top_of_the_whole_run() {
+        // Kutu yalnızca 1..4 satırlarıyla çakışır; tepe 8. satırın üstü. Karolar karışık sırada.
+        let ladders = ladder_col(LADDER_X, &[5, 2, 8, 1, 7, 3, 6, 4]);
+
+        let contact = find_ladder(at_feet(LADDER_X, FLOOR_TOP), H, &ladders)
+            .expect("Kutu merdivenle çakışıyor");
+
+        assert_eq!(
+            contact.top, LADDER_TOP,
+            "top, kutunun değdiği karonun değil sütunun kesintisiz tepesinin üst kenarı olmalı"
+        );
+    }
+
+    #[test]
+    fn test_ladder_find_top_stops_at_a_gap() {
+        // 4. ve 5. satır boş: kutu (kafa y = 68.8) yalnızca alt parçaya değiyor.
+        let ladders = ladder_col(LADDER_X, &[7, 1, 6, 2, 3]);
+
+        let contact = find_ladder(at_feet(LADDER_X, FLOOR_TOP), H, &ladders)
+            .expect("Kutu alt parçayla çakışıyor");
+
+        assert_eq!(
+            contact.top,
+            FLOOR_TOP + 3.0 * TILE,
+            "Boşluğun üstündeki parça sayılmamalı"
+        );
+    }
+
+    #[test]
+    fn test_ladder_find_starts_from_the_highest_overlapping_tile() {
+        // 3. satır boş. Kutu 1, 2 ve 4. satırlarla çakışır: en üstteki adaydan (4) tırmanılır.
+        let top = FLOOR_TOP + 5.0 * TILE;
+        for rows in [[1, 2, 4, 5], [4, 5, 1, 2], [5, 2, 4, 1]] {
+            let ladders = ladder_col(LADDER_X, &rows);
+            let contact = find_ladder(at_feet(LADDER_X, FLOOR_TOP), H, &ladders)
+                .expect("Kutu merdivenle çakışıyor");
+            assert_eq!(
+                contact.top, top,
+                "Karo sırası {:?}: en üstteki adaydan başlanmalı",
+                rows
+            );
+        }
+    }
+
+    #[test]
+    fn test_ladder_find_ignores_a_taller_neighbour_column() {
+        let mut ladders = ladder_col(LADDER_X + TILE, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        ladders.extend(ladder_col(LADDER_X, &[1, 2, 3]));
+
+        let contact = find_ladder(at_feet(LADDER_X, FLOOR_TOP), H, &ladders);
+
+        assert_eq!(
+            contact,
+            Some(LadderContact {
+                center_x: LADDER_X,
+                top: FLOOR_TOP + 3.0 * TILE
+            }),
+            "Yan sütun daha uzun olsa da oyuncunun kendi sütunu ölçülür"
+        );
+    }
+
+    #[test]
+    fn test_ladder_find_uses_the_given_half_size() {
+        let ladders = ladder_col(LADDER_X, &[1, 2, 3, 4, 5]);
+        let top = FLOOR_TOP + 5.0 * TILE;
+        // Merkez tepenin 12 px üstünde.
+        let pos = Vec2::new(LADDER_X, top + 12.0);
+
+        assert_eq!(
+            find_ladder(pos, Vec2::new(4.0, 4.0), &ladders),
+            None,
+            "8 px yüksekliğindeki kutu merdivene uzanmıyor"
+        );
+        assert!(
+            find_ladder(pos, Vec2::new(4.0, 20.0), &ladders).is_some(),
+            "40 px yüksekliğindeki kutu merdivene uzanıyor"
+        );
+        assert!(
+            find_ladder(pos, H, &ladders).is_some(),
+            "Ayaktaki oyuncu kutusu merdivene uzanıyor"
+        );
+    }
+
+    #[test]
+    fn test_ladder_find_none_without_ladders() {
+        assert_eq!(find_ladder(at_feet(0.0, FLOOR_TOP), H, &[]), None);
+    }
+
+    // ---- ladder_top_tiles
+
+    fn sorted_tiles(mut tiles: Vec<Rect>) -> Vec<(f32, f32)> {
+        tiles.sort_by(|a, b| {
+            (a.center().x, a.center().y)
+                .partial_cmp(&(b.center().x, b.center().y))
+                .unwrap()
+        });
+        tiles.iter().map(|t| (t.center().x, t.center().y)).collect()
+    }
+
+    #[test]
+    fn test_ladder_top_tiles_single_column_has_one_top() {
+        // Karışık sırada 1..=5.
+        let ladders = ladder_col(LADDER_X, &[3, 5, 1, 4, 2]);
+
+        let tops = ladder_top_tiles(&ladders);
+
+        assert_eq!(
+            tops,
+            vec![ladders[1]],
+            "Yalnızca en üstteki karo (5. satır) tepedir ve aynı Rect olarak dönmeli"
+        );
+    }
+
+    #[test]
+    fn test_ladder_top_tiles_each_column_has_its_own_top() {
+        // Yan yana iki sütun: soldaki 3, sağdaki 5 karo. Soldakinin tepesinin yanında karo var.
+        let mut ladders = ladder_col(LADDER_X, &[1, 2, 3]);
+        ladders.extend(ladder_col(LADDER_X + TILE, &[1, 2, 3, 4, 5]));
+
+        let tops = sorted_tiles(ladder_top_tiles(&ladders));
+
+        assert_eq!(
+            tops,
+            vec![(LADDER_X, 3.0 * TILE), (LADDER_X + TILE, 5.0 * TILE)],
+            "Her sütunun en üst karosu tepedir; yandaki karo 'üstünde' sayılmaz"
+        );
+    }
+
+    #[test]
+    fn test_ladder_top_tiles_gap_makes_two_tops() {
+        let ladders = ladder_col(LADDER_X, &[1, 2, 5, 6]);
+
+        let tops = sorted_tiles(ladder_top_tiles(&ladders));
+
+        assert_eq!(
+            tops,
+            vec![(LADDER_X, 2.0 * TILE), (LADDER_X, 6.0 * TILE)],
+            "Boşluğun altındaki parçanın en üst karosu da tepedir"
+        );
+    }
+
+    #[test]
+    fn test_ladder_top_tiles_empty_and_single() {
+        assert!(ladder_top_tiles(&[]).is_empty(), "Merdiven yoksa tepe yok");
+
+        let one = ladder_col(LADDER_X, &[4]);
+        assert_eq!(ladder_top_tiles(&one), one, "Tek karo kendi tepesidir");
+    }
+
+    // ---- player_input: dikey niyet (tesisat)
+
+    #[test]
+    fn test_ladder_input_writes_climb_dir_from_held_keys() {
+        let cases: [(&[KeyCode], f32); 7] = [
+            (&[], 0.0),
+            (&[KeyCode::KeyW], 1.0),
+            (&[KeyCode::ArrowUp], 1.0),
+            (&[KeyCode::KeyS], -1.0),
+            (&[KeyCode::ArrowDown], -1.0),
+            (&[KeyCode::KeyW, KeyCode::KeyS], 0.0),
+            (&[KeyCode::Space], 0.0),
+        ];
+        for (keys, expected) in cases {
+            let (mut app, player) = input_app(keys);
+            app.update();
+            let state = app.world().get::<Player>(player).unwrap();
+            assert_eq!(
+                state.climb_dir, expected,
+                "Tuşlar {:?}: climb_dir {} olmalı",
+                keys, expected
+            );
+        }
+    }
+
+    #[test]
+    fn test_ladder_input_climb_dir_resets_when_key_is_released() {
+        let (mut app, player) = input_app(&[KeyCode::KeyW]);
+        app.update();
+        release(&mut app, KeyCode::KeyW);
+        app.update();
+
+        let state = app.world().get::<Player>(player).unwrap();
+        assert_eq!(state.climb_dir, 0.0, "Tuş bırakılınca climb_dir sıfırlanmalı");
+    }
+
+    // ---- player_ladder: tek adım (yalnızca durum makinesi)
+
+    fn spawn_ladder(app: &mut App, x: f32, y: f32) {
+        app.world_mut().spawn((
+            crate::colliders::Ladder,
+            Transform::from_xyz(x, y, 0.0),
+            GlobalTransform::from_xyz(x, y, 0.0),
+        ));
+    }
+
+    // `x` merkezli sütunda `from..=to` satırlarına merdiven karosu.
+    fn spawn_ladder_column(app: &mut App, x: f32, from: i32, to: i32) {
+        for row in from..=to {
+            spawn_ladder(app, x, row as f32 * TILE);
+        }
+    }
+
+    // Standart sahne: 21 karo zemin + LADDER_X sütununda 1..=8 satırlarında merdiven.
+    fn ladder_scene(app: &mut App) {
+        spawn_floor(app, -10, 10, 0.0);
+        spawn_ladder_column(app, LADDER_X, 1, 8);
+    }
+
+    // Yalnızca player_ladder: tek adımın yazdığı değerleri fizik karışmadan okumak için.
+    fn ladder_only_app() -> App {
+        let mut app = App::new();
+        let mut time = Time::<Fixed>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(FIXED_DT));
+        app.insert_resource(time);
+        app.add_systems(Update, player_ladder);
+        app
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct LadderSample {
+        pos: Vec2,
+        feet: f32, // dünya y'si, o anki half_size'a göre
+        vel: Vec2,
+        on_ladder: bool,
+        grounded: bool,
+        jump_buffer: f32,
+        drop_timer: f32,
+        rolling: bool,
+        ledge: bool,
+    }
+
+    fn ladder_sample(app: &App, player: Entity) -> LadderSample {
+        let pos = app
+            .world()
+            .get::<Transform>(player)
+            .unwrap()
+            .translation
+            .truncate();
+        let state = app.world().get::<Player>(player).unwrap();
+        LadderSample {
+            pos,
+            feet: pos.y - state.half_size.y,
+            vel: state.velocity,
+            on_ladder: state.on_ladder,
+            grounded: state.is_grounded,
+            jump_buffer: state.jump_buffer,
+            drop_timer: state.drop_through_timer,
+            rolling: state.roll.is_some(),
+            ledge: state.ledge_climb.is_some(),
+        }
+    }
+
+    // `scene` dünyayı kurar, oyuncu `pos` merkezinde doğar, player_ladder bir kez koşar.
+    fn ladder_state_step(scene: impl Fn(&mut App), state: Player, pos: Vec2) -> LadderSample {
+        let mut app = ladder_only_app();
+        scene(&mut app);
+        let player = app
+            .world_mut()
+            .spawn((
+                state,
+                Transform::from_xyz(pos.x, pos.y, 0.0),
+                GlobalTransform::default(),
+            ))
+            .id();
+        app.update();
+        ladder_sample(&app, player)
+    }
+
+    const CLIMB_UP: Vec2 = Vec2::new(0.0, LADDER_CLIMB_SPEED);
+    const CLIMB_DOWN: Vec2 = Vec2::new(0.0, -LADDER_CLIMB_SPEED);
+
+    #[test]
+    fn test_ladder_state_grab_up_from_floor_and_from_air() {
+        // (ad, yerde mi, konum)
+        let cases = [
+            ("zeminde, merdivenin dibinde", true, at_feet(3.0, FLOOR_TOP)),
+            ("havada, merdivenin ortasında", false, at_feet(-5.0, FLOOR_TOP + 50.0)),
+        ];
+        for (name, grounded, pos) in cases {
+            let s = ladder_state_step(
+                ladder_scene,
+                Player {
+                    climb_dir: 1.0,
+                    is_grounded: grounded,
+                    jump_buffer: 0.15,
+                    velocity: Vec2::new(96.0, -200.0),
+                    ..default()
+                },
+                pos,
+            );
+
+            assert!(s.on_ladder, "{}: yukarı basılıyken merdivene tutunmalı", name);
+            assert!(!s.grounded, "{}: tutununca is_grounded false olmalı", name);
+            assert_eq!(
+                s.jump_buffer, 0.0,
+                "{}: W / ArrowUp'ın yazdığı zıplama isteği silinmeli",
+                name
+            );
+            assert_eq!(
+                s.vel, CLIMB_UP,
+                "{}: hız (0, climb_dir * LADDER_CLIMB_SPEED) olmalı",
+                name
+            );
+            assert_eq!(s.pos, pos, "{}: tutunma adımında konuma dokunulmamalı", name);
+        }
+    }
+
+    #[test]
+    fn test_ladder_state_no_grab_without_up_input() {
+        // (ad, climb_dir, yerde mi, konum)
+        let cases = [
+            ("tuş yok, zeminde", 0.0, true, at_feet(0.0, FLOOR_TOP)),
+            ("tuş yok, havada", 0.0, false, at_feet(0.0, FLOOR_TOP + 50.0)),
+            ("aşağı, havada", -1.0, false, at_feet(0.0, FLOOR_TOP + 50.0)),
+            ("aşağı, merdivenin dibinde zeminde", -1.0, true, at_feet(0.0, FLOOR_TOP + 0.01)),
+            ("aşağı, merdivesiz zeminde", -1.0, true, at_feet(60.0, FLOOR_TOP + 0.01)),
+        ];
+        for (name, climb_dir, grounded, pos) in cases {
+            let s = ladder_state_step(
+                ladder_scene,
+                Player {
+                    climb_dir,
+                    is_grounded: grounded,
+                    jump_buffer: 0.1,
+                    velocity: Vec2::new(96.0, -20.0),
+                    ..default()
+                },
+                pos,
+            );
+
+            assert!(!s.on_ladder, "{}: tutunmamalı", name);
+            assert_eq!(s.grounded, grounded, "{}: is_grounded değişmemeli", name);
+            assert_eq!(s.jump_buffer, 0.1, "{}: jump_buffer'a dokunulmamalı", name);
+            assert_eq!(
+                s.vel,
+                Vec2::new(96.0, -20.0),
+                "{}: hıza dokunulmamalı",
+                name
+            );
+            assert_eq!(s.pos, pos, "{}: konuma dokunulmamalı", name);
+        }
+    }
+
+    #[test]
+    fn test_ladder_state_no_grab_when_center_is_outside_the_column() {
+        // Merkez x = 9: kutu merdivenle çakışıyor ama merkez sütunun dışında.
+        let s = ladder_state_step(
+            ladder_scene,
+            Player {
+                climb_dir: 1.0,
+                ..default()
+            },
+            at_feet(9.0, FLOOR_TOP + 50.0),
+        );
+
+        assert!(!s.on_ladder, "Merkez sütunun dışındayken tutunmamalı");
+    }
+
+    #[test]
+    fn test_ladder_state_no_grab_while_rolling_ledge_climbing_or_dropping() {
+        // Kontrol: aynı konumda, engelsiz oyuncu tutunur.
+        let pos = Vec2::new(LADDER_X, FLOOR_TOP + 40.0);
+        let control = ladder_state_step(
+            ladder_scene,
+            Player {
+                climb_dir: 1.0,
+                half_size: R,
+                ..default()
+            },
+            pos,
+        );
+        assert!(control.on_ladder, "Kontrol: engel yokken tutunmalı");
+
+        let rolling = ladder_state_step(
+            ladder_scene,
+            Player {
+                climb_dir: 1.0,
+                half_size: R,
+                roll: Some(Roll {
+                    dir: 1.0,
+                    elapsed: 0.0,
+                    stand_half_size: H,
+                }),
+                ..default()
+            },
+            pos,
+        );
+        assert!(!rolling.on_ladder, "Yuvarlanırken merdivene tutunulmaz");
+        assert!(rolling.rolling, "Roll'a dokunulmamalı");
+
+        let ledge = ladder_state_step(
+            ladder_scene,
+            Player {
+                climb_dir: 1.0,
+                half_size: R,
+                ledge_climb: Some(LedgeClimb {
+                    from: pos,
+                    to: pos + Vec2::new(10.0, 40.0),
+                    elapsed: 0.0,
+                }),
+                ..default()
+            },
+            pos,
+        );
+        assert!(!ledge.on_ladder, "Kenara tırmanırken merdivene tutunulmaz");
+        assert!(ledge.ledge, "Kenar tırmanışına dokunulmamalı");
+
+        let dropping = ladder_state_step(
+            ladder_scene,
+            Player {
+                climb_dir: 1.0,
+                half_size: R,
+                drop_through_timer: 0.1,
+                ..default()
+            },
+            pos,
+        );
+        assert!(
+            !dropping.on_ladder,
+            "İnme isteği sürerken (drop_through_timer > 0) merdivene tutunulmaz"
+        );
+    }
+
+    // Standart sahne + merdivenin geçtiği platform sırası (4. satır, üst kenar y = 72).
+    const CROSS_PLATFORM_TOP: f32 = 4.0 * TILE + TILE / 2.0;
+    fn ladder_scene_with_platform_row(app: &mut App) {
+        ladder_scene(app);
+        for col in [-3, -2, -1, 1, 2, 3] {
+            spawn_platform(app, col as f32 * TILE, 4.0 * TILE);
+        }
+    }
+
+    #[test]
+    fn test_ladder_state_grab_down_from_ladder_top_and_crossing_platform() {
+        // (ad, sahne, ayak y)
+        let cases: [(&str, fn(&mut App), f32); 2] = [
+            ("merdivenin tepesinde", ladder_scene, LADDER_TOP + 0.01),
+            (
+                "merdivenin geçtiği platformda",
+                ladder_scene_with_platform_row,
+                CROSS_PLATFORM_TOP + 0.01,
+            ),
+        ];
+        for (name, scene, feet) in cases {
+            let pos = at_feet(3.0, feet);
+            let s = ladder_state_step(
+                scene,
+                Player {
+                    climb_dir: -1.0,
+                    is_grounded: true,
+                    jump_buffer: 0.1,
+                    velocity: Vec2::new(96.0, 0.0),
+                    ..default()
+                },
+                pos,
+            );
+
+            assert!(s.on_ladder, "{}: aşağı basınca merdivene girmeli", name);
+            assert!(!s.grounded, "{}: tutununca is_grounded false olmalı", name);
+            assert_eq!(s.jump_buffer, 0.0, "{}: jump_buffer silinmeli", name);
+            assert_eq!(
+                s.vel, CLIMB_DOWN,
+                "{}: hız (0, -LADDER_CLIMB_SPEED) olmalı",
+                name
+            );
+            assert_eq!(s.pos, pos, "{}: tutunma adımında konuma dokunulmamalı", name);
+        }
+    }
+
+    #[test]
+    fn test_ladder_state_no_grab_down_when_not_grounded() {
+        let s = ladder_state_step(
+            ladder_scene,
+            Player {
+                climb_dir: -1.0,
+                is_grounded: false,
+                ..default()
+            },
+            at_feet(LADDER_X, LADDER_TOP + 0.01),
+        );
+
+        assert!(
+            !s.on_ladder,
+            "Aşağı tutunma yalnızca yerdeyken (tepede dururken) olur"
+        );
+    }
+
+    #[test]
+    fn test_ladder_state_no_grab_down_when_ladder_is_only_above_the_feet() {
+        // Merdiven platformun ÜSTÜNDE başlıyor (5..=9), platformun altında merdiven yok.
+        let scene = |app: &mut App| {
+            spawn_floor(app, -10, 10, 0.0);
+            for col in -3..=3 {
+                spawn_platform(app, col as f32 * TILE, 4.0 * TILE);
+            }
+            spawn_ladder_column(app, LADDER_X, 5, 9);
+        };
+        let pos = at_feet(LADDER_X, CROSS_PLATFORM_TOP + 0.01);
+
+        let down = ladder_state_step(
+            scene,
+            Player {
+                climb_dir: -1.0,
+                is_grounded: true,
+                ..default()
+            },
+            pos,
+        );
+        assert!(
+            !down.on_ladder,
+            "Ayakların altında merdiven yok: aşağı basmak tutundurmamalı (gövdenin merdivene değmesi yetmez)"
+        );
+
+        let up = ladder_state_step(
+            scene,
+            Player {
+                climb_dir: 1.0,
+                is_grounded: true,
+                ..default()
+            },
+            pos,
+        );
+        assert!(up.on_ladder, "Kontrol: aynı yerde yukarı basmak tutundurur");
+    }
+
+    #[test]
+    fn test_ladder_state_no_grab_down_when_walls_block_the_way_down() {
+        // Merdivenin tepesi duvar zeminle aynı hizada, delik 1 karo: 1.6 karoluk oyuncu sığmaz.
+        let scene = |app: &mut App| {
+            ladder_scene(app);
+            spawn_wall(app, LADDER_X - TILE, 8.0 * TILE);
+            spawn_wall(app, LADDER_X + TILE, 8.0 * TILE);
+        };
+
+        let s = ladder_state_step(
+            scene,
+            Player {
+                climb_dir: -1.0,
+                is_grounded: true,
+                velocity: Vec2::new(96.0, 0.0),
+                ..default()
+            },
+            at_feet(LADDER_X, LADDER_TOP + 0.01),
+        );
+
+        assert!(
+            !s.on_ladder,
+            "Oyuncu aşağı sığmıyorsa (rect_is_free false) tutunmamalı"
+        );
+        assert_eq!(
+            s.vel,
+            Vec2::new(96.0, 0.0),
+            "Tutunmadıysa hıza dokunulmamalı: oyuncu yürümeye devam eder"
+        );
+    }
+
+    #[test]
+    fn test_ladder_state_climbing_velocity_follows_climb_dir() {
+        let pos = at_feet(LADDER_X, FLOOR_TOP + 40.0);
+        for dir in [-1.0, 0.0, 1.0] {
+            let s = ladder_state_step(
+                ladder_scene,
+                Player {
+                    on_ladder: true,
+                    climb_dir: dir,
+                    // player_input yatay hızı yazmış, önceki adımdan dikey hız kalmış.
+                    velocity: Vec2::new(96.0, 33.0),
+                    ..default()
+                },
+                pos,
+            );
+
+            assert!(s.on_ladder, "climb_dir {}: merdivende kalmalı", dir);
+            assert_eq!(
+                s.vel,
+                Vec2::new(0.0, dir * LADDER_CLIMB_SPEED),
+                "climb_dir {}: yatay hız 0, dikey hız climb_dir * LADDER_CLIMB_SPEED olmalı",
+                dir
+            );
+            assert_eq!(
+                s.pos, pos,
+                "climb_dir {}: konumu player_physics_sweep taşır, player_ladder değil",
+                dir
+            );
+        }
+    }
+
+    #[test]
+    fn test_ladder_state_snaps_x_to_column_center_when_free() {
+        let s = ladder_state_step(
+            ladder_scene,
+            Player {
+                on_ladder: true,
+                ..default()
+            },
+            at_feet(5.0, FLOOR_TOP + 40.0),
+        );
+
+        assert!(s.on_ladder);
+        assert_eq!(s.pos.x, LADDER_X, "Sütun merkezi boşken x oraya hizalanmalı");
+        assert_eq!(
+            s.pos.y,
+            FLOOR_TOP + 40.0 + H.y,
+            "Hizalama y'ye dokunmamalı"
+        );
+    }
+
+    #[test]
+    fn test_ladder_state_does_not_snap_x_into_a_wall_or_locked_door() {
+        // Sol komşu sütunda engel (x -24..-8): x = 5'te kutu (x -7.8..17.8) boş,
+        // sütun merkezinde (x -12.8..12.8) engele girer.
+        let obstacles: [(&str, fn(&mut App, f32, f32), bool); 2] = [
+            ("duvar", spawn_wall, false),
+            ("platform", spawn_platform, true),
+        ];
+        for (name, spawn_tile, should_snap) in obstacles {
+            let s = ladder_state_step(
+                |app: &mut App| {
+                    ladder_scene(app);
+                    spawn_tile(app, LADDER_X - TILE, 4.0 * TILE);
+                },
+                Player {
+                    on_ladder: true,
+                    climb_dir: 1.0,
+                    ..default()
+                },
+                at_feet(5.0, FLOOR_TOP + 40.0),
+            );
+
+            assert!(s.on_ladder, "{}: merdivende kalmalı", name);
+            assert_eq!(s.vel, CLIMB_UP, "{}: tırmanma hızı yazılmalı", name);
+            if should_snap {
+                assert_eq!(s.pos.x, LADDER_X, "{} engel değildir: x hizalanmalı", name);
+            } else {
+                assert_eq!(
+                    s.pos.x, 5.0,
+                    "{}: sütun merkezi dolu, x'e dokunulmamalı",
+                    name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_ladder_state_jump_off_without_up_held() {
+        for dir in [0.0, -1.0] {
+            let s = ladder_state_step(
+                ladder_scene,
+                Player {
+                    on_ladder: true,
+                    climb_dir: dir,
+                    is_grounded: true,
+                    jump_buffer: 0.15,
+                    velocity: Vec2::new(96.0, 0.0),
+                    ..default()
+                },
+                at_feet(LADDER_X, FLOOR_TOP + 40.0),
+            );
+
+            assert!(
+                !s.on_ladder,
+                "climb_dir {}: yukarı basılı değilken zıplama isteği merdivenden atlatmalı",
+                dir
+            );
+            assert_eq!(
+                s.vel,
+                Vec2::new(96.0, Player::default().jump_power),
+                "climb_dir {}: velocity.y = jump_power, velocity.x player_input'un yazdığı gibi kalmalı",
+                dir
+            );
+            assert_eq!(s.jump_buffer, 0.0, "climb_dir {}: istek tüketilmeli", dir);
+            assert!(!s.grounded, "climb_dir {}: atlayan oyuncu havadadır", dir);
+        }
+    }
+
+    #[test]
+    fn test_ladder_state_jump_request_is_swallowed_while_up_is_held() {
+        let s = ladder_state_step(
+            ladder_scene,
+            Player {
+                on_ladder: true,
+                climb_dir: 1.0,
+                jump_buffer: 0.15,
+                ..default()
+            },
+            at_feet(LADDER_X, FLOOR_TOP + 40.0),
+        );
+
+        assert!(s.on_ladder, "Yukarı basılıyken zıplama isteği atlatmamalı");
+        assert_eq!(
+            s.jump_buffer, 0.0,
+            "İstek yutulmalı: yoksa W bırakılınca oyuncu kendiliğinden atlar"
+        );
+        assert_eq!(s.vel, CLIMB_UP, "Tırmanmaya devam etmeli");
+    }
+
+    #[test]
+    fn test_ladder_state_drop_request_lets_go() {
+        let s = ladder_state_step(
+            ladder_scene,
+            Player {
+                on_ladder: true,
+                climb_dir: -1.0,
+                drop_through_timer: DROP_THROUGH_TIME,
+                velocity: Vec2::new(96.0, -LADDER_CLIMB_SPEED),
+                ..default()
+            },
+            at_feet(LADDER_X, FLOOR_TOP + 40.0),
+        );
+
+        assert!(!s.on_ladder, "Aşağı + zıplama merdiveni bıraktırmalı");
+        assert_eq!(
+            s.vel,
+            Vec2::new(96.0, 0.0),
+            "Bırakınca velocity.y = 0 (tırmanma hızı taşınmaz), velocity.x aynen kalır"
+        );
+        assert_eq!(
+            s.drop_timer, DROP_THROUGH_TIME,
+            "Sayaca player_ladder dokunmaz: onu player_gravity_and_jump azaltır"
+        );
+    }
+
+    #[test]
+    fn test_ladder_state_drop_request_wins_over_jump_request() {
+        let s = ladder_state_step(
+            ladder_scene,
+            Player {
+                on_ladder: true,
+                drop_through_timer: DROP_THROUGH_TIME,
+                jump_buffer: 0.1,
+                velocity: Vec2::new(0.0, LADDER_CLIMB_SPEED),
+                ..default()
+            },
+            at_feet(LADDER_X, FLOOR_TOP + 40.0),
+        );
+
+        assert!(!s.on_ladder);
+        assert_eq!(
+            s.vel.y, 0.0,
+            "Bırakma (B1) atlamadan (B2) önce bakılır: oyuncu zıplamamalı"
+        );
+    }
+
+    #[test]
+    fn test_ladder_state_losing_the_ladder_ends_climbing() {
+        // (ad, konum)
+        let cases = [
+            ("merdivenin yanında", at_feet(40.0, FLOOR_TOP + 40.0)),
+            ("merdivenin üstünde", at_feet(LADDER_X, LADDER_TOP + 0.01)),
+        ];
+        for (name, pos) in cases {
+            let s = ladder_state_step(
+                ladder_scene,
+                Player {
+                    on_ladder: true,
+                    climb_dir: 1.0,
+                    velocity: Vec2::new(96.0, LADDER_CLIMB_SPEED),
+                    ..default()
+                },
+                pos,
+            );
+
+            assert!(!s.on_ladder, "{}: merdivene değmeyen oyuncu merdivende kalamaz", name);
+            assert_eq!(
+                s.vel,
+                Vec2::new(96.0, 0.0),
+                "{}: velocity.y = 0 (yoksa tırmanma hızıyla hoplar), velocity.x aynen kalır",
+                name
+            );
+            assert!(!s.grounded, "{}: is_grounded'a dokunulmamalı", name);
+            assert_eq!(s.pos, pos, "{}: konuma dokunulmamalı", name);
+        }
+    }
+
+    #[test]
+    fn test_ladder_state_reaching_the_floor_while_climbing_down_ends_grounded() {
+        let pos = at_feet(LADDER_X, FLOOR_TOP + 0.01);
+        let down = ladder_state_step(
+            ladder_scene,
+            Player {
+                on_ladder: true,
+                climb_dir: -1.0,
+                is_grounded: true,
+                velocity: Vec2::new(96.0, -LADDER_CLIMB_SPEED),
+                ..default()
+            },
+            pos,
+        );
+        assert!(!down.on_ladder, "Aşağı inerken zemine varınca tırmanış bitmeli");
+        assert!(down.grounded, "Oyuncu yerde kalmalı");
+        assert_eq!(
+            down.vel,
+            Vec2::new(96.0, 0.0),
+            "velocity.y = 0, velocity.x aynen kalır (yürüyerek ayrılır)"
+        );
+
+        // Aşağı basılı değilse yerdeki oyuncu merdivende kalır.
+        for (dir, expected) in [(0.0, Vec2::ZERO), (1.0, CLIMB_UP)] {
+            let s = ladder_state_step(
+                ladder_scene,
+                Player {
+                    on_ladder: true,
+                    climb_dir: dir,
+                    is_grounded: true,
+                    ..default()
+                },
+                pos,
+            );
+            assert!(
+                s.on_ladder,
+                "climb_dir {}: aşağı basılı değilken zemin tırmanışı bitirmez",
+                dir
+            );
+            assert_eq!(s.vel, expected, "climb_dir {}: tırmanma hızı yazılmalı", dir);
+        }
+    }
+
+    #[test]
+    fn test_ladder_state_reaching_the_top_ends_standing_on_top() {
+        // Ayaklar tepenin 1 px altında: bu adımda (1.5 px) tepeye varılır.
+        let s = ladder_state_step(
+            ladder_scene,
+            Player {
+                on_ladder: true,
+                climb_dir: 1.0,
+                velocity: Vec2::new(96.0, LADDER_CLIMB_SPEED),
+                ..default()
+            },
+            at_feet(LADDER_X, LADDER_TOP - 1.0),
+        );
+
+        assert!(!s.on_ladder, "Tepeye varınca tırmanış bitmeli");
+        assert!(s.grounded, "Oyuncu tepede ayakta durmalı (is_grounded)");
+        assert!(
+            (s.feet - LADDER_TOP).abs() < 1e-3,
+            "Ayaklar tam tepeye oturmalı: beklenen {}, çıkan {}",
+            LADDER_TOP,
+            s.feet
+        );
+        assert_eq!(
+            s.vel,
+            Vec2::new(96.0, 0.0),
+            "velocity.y = 0, velocity.x aynen kalır"
+        );
+    }
+
+    #[test]
+    fn test_ladder_state_top_is_not_reached_early_or_without_up() {
+        // Tepeye bir adımdan (1.5 px) uzak: tırmanmaya devam.
+        let far = ladder_state_step(
+            ladder_scene,
+            Player {
+                on_ladder: true,
+                climb_dir: 1.0,
+                ..default()
+            },
+            at_feet(LADDER_X, LADDER_TOP - 2.0),
+        );
+        assert!(far.on_ladder, "Tepeye 2 px var: bu adımda varılmaz");
+        assert_eq!(far.vel, CLIMB_UP);
+        assert!(
+            (far.feet - (LADDER_TOP - 2.0)).abs() < 1e-3,
+            "Konuma dokunulmamalı"
+        );
+
+        // Tepenin dibinde ama yukarı basılı değil: merdivende kalır.
+        for dir in [0.0, -1.0] {
+            let s = ladder_state_step(
+                ladder_scene,
+                Player {
+                    on_ladder: true,
+                    climb_dir: dir,
+                    ..default()
+                },
+                at_feet(LADDER_X, LADDER_TOP - 1.0),
+            );
+            assert!(
+                s.on_ladder,
+                "climb_dir {}: yukarı basılı değilken tepeye çıkılmaz",
+                dir
+            );
+            assert!(!s.grounded, "climb_dir {}: is_grounded'a dokunulmamalı", dir);
+            assert!(
+                (s.feet - (LADDER_TOP - 1.0)).abs() < 1e-3,
+                "climb_dir {}: konuma dokunulmamalı",
+                dir
+            );
+        }
+    }
+
+    #[test]
+    fn test_ladder_state_top_uses_the_players_own_half_size() {
+        let half = Vec2::new(8.0, 20.0);
+        let s = ladder_state_step(
+            ladder_scene,
+            Player {
+                on_ladder: true,
+                climb_dir: 1.0,
+                half_size: half,
+                ..default()
+            },
+            Vec2::new(LADDER_X, LADDER_TOP - 1.0 + half.y),
+        );
+
+        assert!(!s.on_ladder && s.grounded, "Tepeye varılmalı");
+        assert!(
+            (s.pos.y - (LADDER_TOP + half.y)).abs() < 1e-3,
+            "Merkez y = tepe + oyuncunun kendi half_size.y'si olmalı: beklenen {}, çıkan {}",
+            LADDER_TOP + half.y,
+            s.pos.y
+        );
+    }
+
+    // ---- Korumalar: mevcut sistemler tek başına
+
+    #[test]
+    fn test_ladder_guard_gravity_leaves_climbing_player_alone() {
+        let run = |on_ladder: bool, grounded: bool| {
+            let mut app = App::new();
+            let mut time = Time::<Fixed>::default();
+            time.advance_by(std::time::Duration::from_secs_f32(FIXED_DT));
+            app.insert_resource(time);
+            app.add_systems(Update, player_gravity_and_jump);
+            let player = app
+                .world_mut()
+                .spawn((
+                    Player {
+                        on_ladder,
+                        is_grounded: grounded,
+                        velocity: CLIMB_UP,
+                        jump_buffer: 0.1,
+                        drop_through_timer: 0.1,
+                        ..default()
+                    },
+                    Transform::default(),
+                ))
+                .id();
+            app.update();
+            ladder_sample(&app, player)
+        };
+
+        let control = run(false, false);
+        assert!(
+            control.vel.y < LADDER_CLIMB_SPEED,
+            "Kontrol: merdivende olmayan oyuncuya yerçekimi işler"
+        );
+
+        for grounded in [false, true] {
+            let s = run(true, grounded);
+            assert_eq!(
+                s.vel, CLIMB_UP,
+                "Merdivende (yerde: {}) yerçekimi de zıplama da hızı değiştirmemeli",
+                grounded
+            );
+            assert_eq!(
+                s.jump_buffer, 0.1,
+                "Merdivende (yerde: {}) jump_buffer azalmamalı",
+                grounded
+            );
+            assert_eq!(
+                s.drop_timer, 0.1,
+                "Merdivende (yerde: {}) drop_through_timer azalmamalı",
+                grounded
+            );
+            assert_eq!(
+                s.grounded, grounded,
+                "Merdivende is_grounded'a dokunulmamalı"
+            );
+        }
+    }
+
+    // Yalnızca player_physics_sweep: oyuncu `feet` hizasında, verilen durumla `steps` adım koşar.
+    fn ladder_sweep_run(
+        scene: impl Fn(&mut App),
+        state: Player,
+        feet: f32,
+        steps: usize,
+    ) -> LadderSample {
+        let mut app = physics_app();
+        scene(&mut app);
+        let pos = at_feet(LADDER_X, feet);
+        let player = app
+            .world_mut()
+            .spawn((
+                state,
+                Transform::from_xyz(pos.x, pos.y, 0.0),
+                GlobalTransform::default(),
+            ))
+            .id();
+        for _ in 0..steps {
+            app.update();
+        }
+        ladder_sample(&app, player)
+    }
+
+    // 5 karoluk platform sırası, üst kenar y = 72.
+    fn platform_row_scene(app: &mut App) {
+        for col in -2..=2 {
+            spawn_platform(app, col as f32 * TILE, 4.0 * TILE);
+        }
+    }
+
+    // Tek başına merdiven sütunu, 1..=4: tepe y = 72.
+    const SHORT_LADDER_TOP: f32 = 4.0 * TILE + TILE / 2.0;
+    fn short_ladder_scene(app: &mut App) {
+        spawn_ladder_column(app, LADDER_X, 1, 4);
+    }
+
+    #[test]
+    fn test_ladder_guard_platform_climbing_player_passes_through_platforms() {
+        let falling = |on_ladder: bool| Player {
+            on_ladder,
+            velocity: CLIMB_DOWN,
+            ..default()
+        };
+
+        let control = ladder_sweep_run(platform_row_scene, falling(false), 80.0, 20);
+        assert!(
+            control.grounded && (control.feet - CROSS_PLATFORM_TOP).abs() < 0.05,
+            "Kontrol: tırmanmayan oyuncu platformda durur, ayak y = {}",
+            control.feet
+        );
+
+        let s = ladder_sweep_run(platform_row_scene, falling(true), 80.0, 20);
+        assert!(
+            (s.feet - (80.0 - 20.0 * CLIMB_STEP)).abs() < 1e-3,
+            "Merdivendeki oyuncu platformun içinden inmeli: beklenen ayak y = {}, çıkan {}",
+            80.0 - 20.0 * CLIMB_STEP,
+            s.feet
+        );
+        assert!(!s.grounded, "Platform merdivendeki oyuncuya zemin olmamalı");
+    }
+
+    #[test]
+    fn test_ladder_guard_platform_idle_climbing_player_is_not_grounded_by_platform() {
+        let idle = |on_ladder: bool| Player {
+            on_ladder,
+            ..default()
+        };
+
+        let control = ladder_sweep_run(platform_row_scene, idle(false), CROSS_PLATFORM_TOP, 1);
+        assert!(
+            control.grounded,
+            "Kontrol: tırmanmayan oyuncu platformun üstünde yerdedir"
+        );
+
+        let s = ladder_sweep_run(platform_row_scene, idle(true), CROSS_PLATFORM_TOP, 1);
+        assert!(
+            !s.grounded,
+            "Merdivende asılı duran oyuncu platform hizasında 'yerde' sayılmamalı (zemin kontrolü de filtrelenmeli)"
+        );
+    }
+
+    #[test]
+    fn test_ladder_guard_platform_non_climbing_player_lands_on_ladder_top() {
+        let s = ladder_sweep_run(
+            short_ladder_scene,
+            Player {
+                velocity: CLIMB_DOWN,
+                ..default()
+            },
+            SHORT_LADDER_TOP + 8.0,
+            20,
+        );
+
+        assert!(s.grounded, "Tırmanmayan oyuncu merdivenin tepesine basmalı");
+        assert!(
+            (s.feet - SHORT_LADDER_TOP).abs() < 0.05,
+            "Ayaklar tepede (y = {}) durmalı, çıkan {}",
+            SHORT_LADDER_TOP,
+            s.feet
+        );
+    }
+
+    #[test]
+    fn test_ladder_guard_platform_player_standing_on_ladder_top_stays_grounded() {
+        let s = ladder_sweep_run(
+            short_ladder_scene,
+            Player::default(),
+            SHORT_LADDER_TOP + 0.01,
+            1,
+        );
+
+        assert!(
+            s.grounded,
+            "Tepede duran (hızı 0) oyuncu yerde sayılmalı: zemin kontrolü tepeleri de görmeli"
+        );
+    }
+
+    #[test]
+    fn test_ladder_guard_platform_only_the_top_tile_is_solid() {
+        // Ayaklar tepenin 12 px altında, merdivenin içinde: alttaki karolar tutmamalı.
+        let s = ladder_sweep_run(
+            short_ladder_scene,
+            Player {
+                velocity: CLIMB_DOWN,
+                ..default()
+            },
+            SHORT_LADDER_TOP - 12.0,
+            20,
+        );
+
+        assert!(
+            (s.feet - (SHORT_LADDER_TOP - 12.0 - 20.0 * CLIMB_STEP)).abs() < 1e-3,
+            "Yalnızca tepe karosu platformdur; alt karolar oyuncuyu durdurmamalı, ayak y = {}",
+            s.feet
+        );
+    }
+
+    #[test]
+    fn test_ladder_guard_platform_climbing_player_passes_through_ladder_top() {
+        let s = ladder_sweep_run(
+            short_ladder_scene,
+            Player {
+                on_ladder: true,
+                velocity: CLIMB_DOWN,
+                ..default()
+            },
+            SHORT_LADDER_TOP + 0.01,
+            20,
+        );
+
+        assert!(
+            (s.feet - (SHORT_LADDER_TOP + 0.01 - 20.0 * CLIMB_STEP)).abs() < 1e-3,
+            "Merdivendeki oyuncu tepe karosunun içinden inebilmeli, ayak y = {}",
+            s.feet
+        );
+    }
+
+    #[test]
+    fn test_ladder_guard_platform_drop_request_falls_through_ladder_top() {
+        let s = ladder_sweep_run(
+            short_ladder_scene,
+            Player {
+                drop_through_timer: DROP_THROUGH_TIME,
+                velocity: CLIMB_DOWN,
+                ..default()
+            },
+            SHORT_LADDER_TOP + 0.01,
+            20,
+        );
+
+        assert!(
+            s.feet < SHORT_LADDER_TOP - 20.0,
+            "İnme sayacı sürerken tepe karosu da görünmemeli, ayak y = {}",
+            s.feet
+        );
+    }
+
+    #[test]
+    fn test_ladder_guard_platform_walls_still_stop_a_climbing_player() {
+        // Zemin duvarı (üst kenar y = 8) ve tavan duvarı (alt kenar y = 120).
+        let scene = |app: &mut App| {
+            spawn_floor(app, -2, 2, 0.0);
+            spawn_floor(app, -2, 2, 8.0 * TILE);
+        };
+        let ceiling_bottom = 8.0 * TILE - TILE / 2.0;
+
+        let down = ladder_sweep_run(
+            scene,
+            Player {
+                on_ladder: true,
+                velocity: CLIMB_DOWN,
+                ..default()
+            },
+            FLOOR_TOP + 10.0,
+            20,
+        );
+        assert!(
+            down.grounded && (down.feet - FLOOR_TOP).abs() < 0.05,
+            "Merdivendeki oyuncu duvar zeminde durmalı, ayak y = {}",
+            down.feet
+        );
+
+        let up = ladder_sweep_run(
+            scene,
+            Player {
+                on_ladder: true,
+                velocity: CLIMB_UP,
+                ..default()
+            },
+            ceiling_bottom - 2.0 * H.y - 10.0,
+            20,
+        );
+        let head = up.feet + 2.0 * H.y;
+        assert!(
+            (head - ceiling_bottom).abs() < 0.05,
+            "Merdivendeki oyuncu duvar tavana çarpmalı: kafa y = {}, tavan {}",
+            head,
+            ceiling_bottom
+        );
+    }
+
+    #[test]
+    fn test_ladder_guard_roll_does_not_start_on_ladder() {
+        // Merdivenin dibinde, ayakları yerde: is_grounded true olsa da roll başlamamalı.
+        let run = |on_ladder: bool| {
+            let mut app = roll_only_app();
+            let player = app
+                .world_mut()
+                .spawn((
+                    Player {
+                        on_ladder,
+                        is_grounded: true,
+                        roll_buffer: ROLL_BUFFER_TIME,
+                        ..default()
+                    },
+                    Transform::from_xyz(0.0, FLOOR_TOP + H.y, 0.0),
+                    GlobalTransform::default(),
+                ))
+                .id();
+            app.update();
+            let pos = app.world().get::<Transform>(player).unwrap().translation;
+            let state = app.world().get::<Player>(player).unwrap();
+            (
+                state.roll.is_some(),
+                state.half_size,
+                pos.y,
+                state.roll_buffer,
+            )
+        };
+
+        let (control, ..) = run(false);
+        assert!(control, "Kontrol: merdivende olmayan oyuncu yuvarlanır");
+
+        let (rolling, half, y, buffer) = run(true);
+        assert!(!rolling, "Merdivendeyken roll başlamamalı");
+        assert_eq!(half, H, "Kutu küçülmemeli");
+        assert_eq!(y, FLOOR_TOP + H.y, "Konuma dokunulmamalı");
+        assert!(
+            buffer > 0.0,
+            "Bekleyen istek silinmez, kendi süresinde söner (kalan {})",
+            buffer
+        );
+    }
+
+    #[test]
+    fn test_ladder_guard_ledge_does_not_grab_on_ladder() {
+        // 6 tile'lık bloğun yanında, ayakları zeminden 4.5 tile yukarıda, bloğa doğru basıyor.
+        let run = |on_ladder: bool| {
+            let mut app = App::new();
+            let mut time = Time::<Fixed>::default();
+            time.advance_by(std::time::Duration::from_secs_f32(FIXED_DT));
+            app.insert_resource(time);
+            app.add_systems(Update, player_ledge_climb);
+            spawn_floor(&mut app, -8, 12, 0.0);
+            spawn_block(&mut app, 6, spawn_wall);
+            let player = app
+                .world_mut()
+                .spawn((
+                    Player {
+                        on_ladder,
+                        move_dir: 1.0,
+                        ..default()
+                    },
+                    Transform::from_xyz(
+                        BLOCK_LEFT - H.x - 0.5,
+                        FLOOR_TOP + 4.5 * TILE + H.y,
+                        0.0,
+                    ),
+                    GlobalTransform::default(),
+                ))
+                .id();
+            app.update();
+            app.world()
+                .get::<Player>(player)
+                .unwrap()
+                .ledge_climb
+                .is_some()
+        };
+
+        assert!(
+            run(false),
+            "Kontrol: merdivende olmayan oyuncu bu konumda kenara tutunur"
+        );
+        assert!(!run(true), "Merdivendeyken kenara tutunma başlamamalı");
+    }
+
+    // ---- Gerçek PlayerPlugin: zincir sırası ve bütün mekanik
+
+    // Gerçek PlayerPlugin zinciri. Oyuncu, MovementWorld taşıyan dünya entity'sinin
+    // çocuğu olmalı (players_adopted_by_world geçsin): spawn_climber bunu kurar.
+    fn ladder_plugin_app() -> (App, Entity) {
+        let mut app = App::new();
+        let mut time = Time::<Fixed>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(FIXED_DT));
+        app.insert_resource(time);
+        app.insert_resource(ButtonInput::<KeyCode>::default());
+        app.add_plugins(PlayerPlugin);
+        let world = app
+            .world_mut()
+            .spawn((Transform::default(), MovementWorld))
+            .id();
+        (app, world)
+    }
+
+    // Standart sahnede (zemin + 1..=8 merdiven) gerçek zincir.
+    fn ladder_plugin_scene() -> (App, Entity) {
+        let (mut app, world) = ladder_plugin_app();
+        ladder_scene(&mut app);
+        (app, world)
+    }
+
+    // Oyuncu ayakları `feet` hizasında, verilen durumla doğar.
+    fn spawn_climber(app: &mut App, world: Entity, state: Player, x: f32, feet: f32) -> Entity {
+        let y = feet + state.half_size.y;
+        app.world_mut()
+            .spawn((
+                state,
+                Transform::from_xyz(x, y, 0.0),
+                GlobalTransform::default(),
+                ChildOf(world),
+            ))
+            .id()
+    }
+
+    // Zeminde ayakta duran oyuncu.
+    fn standing() -> Player {
+        Player {
+            is_grounded: true,
+            ..default()
+        }
+    }
+
+    // Merdivende asılı oyuncu.
+    fn climbing() -> Player {
+        Player {
+            on_ladder: true,
+            ..default()
+        }
+    }
+
+    // Bir FixedUpdate adımı; InputPlugin'in yaptığı gibi just_pressed'i adım sonunda temizler.
+    fn ladder_step(app: &mut App, player: Entity) -> LadderSample {
+        app.world_mut().run_schedule(FixedUpdate);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+        ladder_sample(app, player)
+    }
+
+    fn ladder_run(app: &mut App, player: Entity, steps: usize) -> Vec<LadderSample> {
+        (0..steps).map(|_| ladder_step(app, player)).collect()
+    }
+
+    #[test]
+    fn test_ladder_plugin_grab_with_w_clears_the_jump_request() {
+        // W hem zıplama isteği hem climb_dir yazar. Zincir doğruysa tutunma isteği siler:
+        // oyuncu zıplamaz, 3 adımda 3 tırmanma adımı kadar yükselir ve sütuna hizalanır.
+        for up in [KeyCode::KeyW, KeyCode::ArrowUp] {
+            let (mut app, world) = ladder_plugin_scene();
+            let player = spawn_climber(&mut app, world, standing(), 3.0, FLOOR_TOP);
+            press(&mut app, up);
+
+            let s = *ladder_run(&mut app, player, 3).last().unwrap();
+
+            assert!(
+                s.on_ladder,
+                "{:?}: player_ladder zincire player_input'tan sonra eklenmeli (tutunma hiç başlamadı)",
+                up
+            );
+            assert!(
+                (s.feet - (FLOOR_TOP + 3.0 * CLIMB_STEP)).abs() < 1e-3,
+                "{:?}: oyuncu zıplamamalı, 3 adımda {:.3} px tırmanmalı; ayak y beklenen {:.3}, çıkan {:.3}",
+                up,
+                3.0 * CLIMB_STEP,
+                FLOOR_TOP + 3.0 * CLIMB_STEP,
+                s.feet
+            );
+            assert_eq!(s.vel, CLIMB_UP, "{:?}: hız tırmanma hızı olmalı", up);
+            assert_eq!(s.pos.x, LADDER_X, "{:?}: oyuncu sütuna hizalanmalı", up);
+            assert_eq!(s.jump_buffer, 0.0, "{:?}: zıplama isteği silinmiş olmalı", up);
+        }
+    }
+
+    #[test]
+    fn test_ladder_plugin_ladder_beats_roll_requested_on_the_same_step() {
+        // Sıra yanlışsa (ladder, roll'dan sonra) yerdeki oyuncu önce yuvarlanır ve tutunamaz.
+        let (mut app, world) = ladder_plugin_scene();
+        let player = spawn_climber(&mut app, world, standing(), 0.0, FLOOR_TOP);
+        press(&mut app, KeyCode::KeyW);
+        press(&mut app, KeyCode::ShiftLeft);
+
+        let samples = ladder_run(&mut app, player, 30);
+        let s = samples[2];
+
+        assert!(
+            s.on_ladder,
+            "player_ladder, player_roll'dan önce koşmalı: aynı adımda istenen roll tutunmayı engelledi"
+        );
+        assert!(
+            samples.iter().all(|s| !s.rolling),
+            "Merdivendeyken roll başlamamalı (bekleyen istek sönene kadar da)"
+        );
+        assert!(
+            (s.feet - (FLOOR_TOP + 3.0 * CLIMB_STEP)).abs() < 1e-3,
+            "Tutunma + roll aynı adımda: 3 adımda {:.3} px tırmanılmalı, ayak y = {:.3}",
+            3.0 * CLIMB_STEP,
+            s.feet
+        );
+    }
+
+    #[test]
+    fn test_ladder_plugin_no_gravity_while_hanging() {
+        let (mut app, world) = ladder_plugin_scene();
+        let start = FLOOR_TOP + 40.0;
+        let player = spawn_climber(&mut app, world, climbing(), 2.0, start);
+
+        let samples = ladder_run(&mut app, player, 60);
+
+        for (i, s) in samples.iter().enumerate() {
+            assert!(s.on_ladder, "Adım {}: tuş yokken merdivende asılı kalmalı", i);
+            assert!(
+                (s.feet - start).abs() < 1e-4,
+                "Adım {}: merdivende yerçekimi işlememeli, ayak y beklenen {}, çıkan {}",
+                i,
+                start,
+                s.feet
+            );
+            assert_eq!(s.vel, Vec2::ZERO, "Adım {}: hız sıfır olmalı", i);
+        }
+        assert_eq!(
+            samples.last().unwrap().pos.x,
+            LADDER_X,
+            "Oyuncu sütuna hizalanmış olmalı"
+        );
+    }
+
+    #[test]
+    fn test_ladder_plugin_grabs_ladder_mid_air_when_up_is_held() {
+        let (mut app, world) = ladder_plugin_scene();
+        let start = FLOOR_TOP + 60.0;
+        let player = spawn_climber(
+            &mut app,
+            world,
+            Player {
+                velocity: Vec2::new(0.0, -200.0),
+                ..default()
+            },
+            0.0,
+            start,
+        );
+        press(&mut app, KeyCode::KeyW);
+
+        let samples = ladder_run(&mut app, player, 4);
+
+        assert!(samples[0].on_ladder, "Düşerken yukarı basılıysa ilk adımda tutunmalı");
+        assert!(
+            (samples[3].feet - (start + 4.0 * CLIMB_STEP)).abs() < 1e-3,
+            "Düşüş hızı silinmeli ve tırmanış başlamalı: ayak y beklenen {:.3}, çıkan {:.3}",
+            start + 4.0 * CLIMB_STEP,
+            samples[3].feet
+        );
+    }
+
+    #[test]
+    fn test_ladder_plugin_climbs_to_the_top_and_stands_there() {
+        let (mut app, world) = ladder_plugin_scene();
+        let player = spawn_climber(&mut app, world, standing(), 0.0, FLOOR_TOP);
+        press(&mut app, KeyCode::KeyW);
+
+        // 8 tile = 128 px, adım başına 1.5 px: ~86 adım. Sonra W basılı 60 adım daha.
+        let samples = ladder_run(&mut app, player, 150);
+        let climb_steps = samples.iter().filter(|s| s.on_ladder).count();
+        let highest = samples.iter().map(|s| s.feet).fold(f32::MIN, f32::max);
+
+        assert!(
+            (80..=90).contains(&climb_steps),
+            "8 tile'lık merdiven ~86 adımda tırmanılmalı, çıkan {}",
+            climb_steps
+        );
+        assert!(
+            highest < LADDER_TOP + 0.05,
+            "Oyuncu tepenin üstüne hoplamamalı: en yüksek ayak y = {}, tepe {}",
+            highest,
+            LADDER_TOP
+        );
+        for (i, s) in samples.iter().enumerate().skip(climb_steps) {
+            assert!(
+                !s.on_ladder && s.grounded,
+                "Adım {}: tepeye varan oyuncu W basılıyken de tepede ayakta durmalı (yeniden tutunmamalı, düşmemeli)",
+                i
+            );
+            assert!(
+                (s.feet - LADDER_TOP).abs() < 0.05,
+                "Adım {}: ayaklar tepede (y = {}) olmalı, çıkan {}",
+                i,
+                LADDER_TOP,
+                s.feet
+            );
+        }
+    }
+
+    #[test]
+    fn test_ladder_plugin_top_out_is_clean_from_every_start_height() {
+        // Başlangıç yüksekliği 0.037 px adımlarla 3 px boyunca taranır (bir tırmanma adımı
+        // 1.5 px): ayaklar tepeye hangi uzaklıktan yaklaşırsa yaklaşsın oyuncu merdiveni
+        // TEK seferde bırakmalı, yeniden tutunmamalı ve tepenin üstüne hoplamamalı.
+        for k in 0..82 {
+            let start = FLOOR_TOP + 60.0 + k as f32 * 0.037;
+            let (mut app, world) = ladder_plugin_scene();
+            let player = spawn_climber(&mut app, world, climbing(), 0.0, start);
+            press(&mut app, KeyCode::KeyW);
+
+            let samples = ladder_run(&mut app, player, 90);
+            let mut on = true;
+            let mut releases = 0;
+            let mut regrabs = 0;
+            for s in &samples {
+                if on && !s.on_ladder {
+                    releases += 1;
+                }
+                if !on && s.on_ladder {
+                    regrabs += 1;
+                }
+                on = s.on_ladder;
+            }
+            let highest = samples.iter().map(|s| s.feet).fold(f32::MIN, f32::max);
+            let last = *samples.last().unwrap();
+
+            assert_eq!(
+                (releases, regrabs),
+                (1, 0),
+                "Başlangıç ayak y = {:.3}: merdiven tam bir kez bırakılmalı, yeniden tutunulmamalı (bırakma {}, yeniden tutunma {})",
+                start,
+                releases,
+                regrabs
+            );
+            assert!(
+                highest < LADDER_TOP + 0.05,
+                "Başlangıç ayak y = {:.3}: oyuncu tepenin üstüne hoplamamalı, en yüksek ayak y = {:.3}, tepe {}",
+                start,
+                highest,
+                LADDER_TOP
+            );
+            assert!(
+                last.grounded && (last.feet - LADDER_TOP).abs() < 0.05,
+                "Başlangıç ayak y = {:.3}: oyuncu tepede ayakta durmalı, ayak y = {:.3}",
+                start,
+                last.feet
+            );
+        }
+    }
+
+    #[test]
+    fn test_ladder_state_top_is_reached_before_the_contact_dead_zone() {
+        // Ayaklar tepenin 1.55 px altında: bir adım (1.5 px) onları tepenin 0.05 px altına,
+        // find_ladder'ın temas görmediği banda (CONTACT_SKIN) sokardı. Tepeye şimdi çıkılmalı.
+        let s = ladder_state_step(
+            ladder_scene,
+            Player {
+                on_ladder: true,
+                climb_dir: 1.0,
+                ..default()
+            },
+            at_feet(LADDER_X, LADDER_TOP - CLIMB_STEP - 0.05),
+        );
+
+        assert!(
+            !s.on_ladder && s.grounded,
+            "Bir adım sonra temas kaybolacaksa tepeye bu adımda çıkılmalı"
+        );
+        assert!(
+            (s.feet - LADDER_TOP).abs() < 1e-3,
+            "Ayaklar tepeye oturmalı: beklenen {}, çıkan {}",
+            LADDER_TOP,
+            s.feet
+        );
+    }
+
+    #[test]
+    fn test_ladder_plugin_standing_on_ladder_top_and_jumping_with_w() {
+        let (mut app, world) = ladder_plugin_scene();
+        let player = spawn_climber(&mut app, world, Player::default(), 4.0, LADDER_TOP + 20.0);
+
+        // Tuşsuz düşen oyuncu tepeye basar ve orada kalır.
+        let samples = ladder_run(&mut app, player, 60);
+        assert!(
+            samples.iter().all(|s| !s.on_ladder),
+            "Tuşa basmayan oyuncu merdivene tutunmamalı"
+        );
+        let landed = *samples.last().unwrap();
+        assert!(
+            landed.grounded && (landed.feet - LADDER_TOP).abs() < 0.05,
+            "Tırmanmayan oyuncu merdivenin tepesinde durmalı: ayak y = {}, tepe {}",
+            landed.feet,
+            LADDER_TOP
+        );
+        assert_eq!(landed.pos.x, 4.0, "Tepede duran oyuncu sütuna çekilmemeli");
+
+        // Tepede W zıplatır: gövde merdivene değmediği için tutunma yok.
+        press(&mut app, KeyCode::KeyW);
+        let jumped = ladder_step(&mut app, player);
+        assert!(
+            !jumped.on_ladder && jumped.vel.y > 0.5 * Player::default().jump_power,
+            "Merdivenin tepesinde W zıplatmalı (tutundurmamalı): velocity.y = {}",
+            jumped.vel.y
+        );
+    }
+
+    #[test]
+    fn test_ladder_plugin_climbs_down_from_top_through_platforms_to_the_floor() {
+        // Merdiven 4. satırdaki platform sırasının içinden geçiyor.
+        let (mut app, world) = ladder_plugin_app();
+        ladder_scene_with_platform_row(&mut app);
+        let player = spawn_climber(&mut app, world, standing(), 0.0, LADDER_TOP + 0.01);
+        press(&mut app, KeyCode::KeyS);
+
+        let samples = ladder_run(&mut app, player, 150);
+        let climb_steps = samples.iter().filter(|s| s.on_ladder).count();
+        let last = *samples.last().unwrap();
+
+        assert!(
+            samples[0].on_ladder,
+            "Tepede dururken aşağı basınca merdivene girmeli"
+        );
+        assert!(
+            (80..=90).contains(&climb_steps),
+            "Oyuncu 8 tile'ı tırmanarak inmeli (~86 adım; platformda ya da tepede takılmamalı, düşmemeli), çıkan {}",
+            climb_steps
+        );
+        assert!(
+            !last.on_ladder && last.grounded,
+            "Zemine varınca tırmanış bitmeli ve oyuncu yerde olmalı"
+        );
+        assert!(
+            (last.feet - FLOOR_TOP).abs() < 0.05,
+            "Oyuncu zemine (y = {}) inmeli, ayak y = {}",
+            FLOOR_TOP,
+            last.feet
+        );
+    }
+
+    #[test]
+    fn test_ladder_plugin_jump_off_with_space() {
+        let (mut app, world) = ladder_plugin_scene();
+        let start = FLOOR_TOP + 40.0;
+        let player = spawn_climber(&mut app, world, climbing(), 0.0, start);
+        ladder_run(&mut app, player, 3);
+        press(&mut app, KeyCode::KeyD);
+        press(&mut app, KeyCode::Space);
+
+        let first = ladder_step(&mut app, player);
+        let jump_power = Player::default().jump_power;
+        let gravity = jump_gravity(JUMP_HEIGHT, JUMP_TIME_TO_APEX);
+        let expected_vy = jump_power - gravity * FIXED_DT;
+
+        assert!(!first.on_ladder, "Space (yukarı basılı değilken) merdivenden atlatmalı");
+        assert!(
+            (first.vel.y - expected_vy).abs() < 1e-2,
+            "Atlama normal zıplama gibi başlamalı (yerçekimi aynı adımda işler): velocity.y beklenen {:.3}, çıkan {:.3}",
+            expected_vy,
+            first.vel.y
+        );
+        assert!(
+            (first.feet - (start + expected_vy * FIXED_DT)).abs() < 1e-2,
+            "player_ladder, player_gravity_and_jump'tan önce koşmalı: ayak y beklenen {:.3}, çıkan {:.3}",
+            start + expected_vy * FIXED_DT,
+            first.feet
+        );
+        assert!(first.pos.x > 0.0, "Yön tuşu basılıysa atlarken yatay hareket etmeli");
+
+        let rest = ladder_run(&mut app, player, 20);
+        assert!(
+            rest.iter().all(|s| !s.on_ladder),
+            "Yukarı basılı değilken atlayan oyuncu yeniden tutunmamalı"
+        );
+    }
+
+    #[test]
+    fn test_ladder_plugin_space_while_holding_up_keeps_climbing() {
+        let (mut app, world) = ladder_plugin_scene();
+        let start = FLOOR_TOP + 20.0;
+        let player = spawn_climber(&mut app, world, climbing(), 0.0, start);
+        press(&mut app, KeyCode::KeyW);
+        ladder_run(&mut app, player, 3);
+        press(&mut app, KeyCode::Space);
+        let samples = ladder_run(&mut app, player, 3);
+        // W bırakılınca yutulmuş istek geri gelmemeli.
+        release(&mut app, KeyCode::KeyW);
+        let after = ladder_run(&mut app, player, 20);
+
+        assert!(
+            samples.iter().chain(after.iter()).all(|s| s.on_ladder),
+            "Yukarı basılıyken Space atlatmamalı; W bırakılınca da oyuncu merdivende kalmalı"
+        );
+        assert!(
+            (samples[2].feet - (start + 6.0 * CLIMB_STEP)).abs() < 1e-3,
+            "Tırmanış kesintisiz sürmeli: ayak y beklenen {:.3}, çıkan {:.3}",
+            start + 6.0 * CLIMB_STEP,
+            samples[2].feet
+        );
+    }
+
+    #[test]
+    fn test_ladder_plugin_down_plus_jump_lets_go_and_falls_to_the_floor() {
+        let (mut app, world) = ladder_plugin_scene();
+        let player = spawn_climber(&mut app, world, climbing(), 0.0, FLOOR_TOP + 80.0);
+        press(&mut app, KeyCode::KeyS);
+        let before = ladder_run(&mut app, player, 3);
+        assert!(
+            before.iter().all(|s| s.on_ladder),
+            "Aşağı basılıyken oyuncu merdivenden iniyor olmalı"
+        );
+        press(&mut app, KeyCode::Space);
+
+        // S basılı kalıyor: bırakılan oyuncu düşerken yeniden tutunmamalı.
+        let samples = ladder_run(&mut app, player, 60);
+        let last = *samples.last().unwrap();
+
+        assert!(
+            samples.iter().all(|s| !s.on_ladder),
+            "Aşağı + zıplama merdiveni bıraktırmalı; aşağı tuşu basılı kalsa da yeniden tutunmamalı"
+        );
+        assert!(
+            samples[0].vel.y < 0.0 && samples[0].vel.y > -LADDER_CLIMB_SPEED,
+            "Bırakılan oyuncu tırmanma hızıyla değil yerçekimiyle düşmeye başlamalı: velocity.y = {}",
+            samples[0].vel.y
+        );
+        assert!(
+            last.grounded && (last.feet - FLOOR_TOP).abs() < 0.05,
+            "Oyuncu zemine düşmeli, ayak y = {}",
+            last.feet
+        );
+    }
+
+    #[test]
+    fn test_ladder_plugin_falls_when_the_ladder_ends_above_the_floor() {
+        // Merdiven 6..=10: alt kenarı y = 88, zeminden 5 tile yukarıda.
+        let (mut app, world) = ladder_plugin_app();
+        spawn_floor(&mut app, -10, 10, 0.0);
+        spawn_ladder_column(&mut app, LADDER_X, 6, 10);
+        let player = spawn_climber(&mut app, world, climbing(), 0.0, 100.0);
+        press(&mut app, KeyCode::KeyS);
+
+        let samples = ladder_run(&mut app, player, 150);
+        let climb_steps = samples.iter().filter(|s| s.on_ladder).count();
+        let last = *samples.last().unwrap();
+
+        // Kafa (ayak + 60.8) merdivenin altına (y = 88) inene kadar: ~73 px, ~49 adım.
+        assert!(
+            (44..=54).contains(&climb_steps),
+            "Oyuncu merdivenin alt ucuna kadar tırmanarak inmeli (~49 adım), çıkan {}",
+            climb_steps
+        );
+        assert!(
+            samples.iter().skip(climb_steps).all(|s| !s.on_ladder),
+            "Merdiven bitince oyuncu düşmeli ve yeniden tutunmamalı"
+        );
+        assert!(
+            last.grounded && (last.feet - FLOOR_TOP).abs() < 0.05,
+            "Oyuncu zemine düşmeli, ayak y = {}",
+            last.feet
+        );
+    }
+
+    #[test]
+    fn test_ladder_plugin_wall_collision_stays_on_while_climbing() {
+        // Merdivenin iki yanında, 6. satırda duvar: 1 karoluk boşluktan 1.6 karoluk oyuncu geçemez.
+        let (mut app, world) = ladder_plugin_scene();
+        spawn_wall(&mut app, LADDER_X - TILE, 6.0 * TILE);
+        spawn_wall(&mut app, LADDER_X + TILE, 6.0 * TILE);
+        let ceiling_bottom = 6.0 * TILE - TILE / 2.0;
+        let player = spawn_climber(&mut app, world, standing(), 0.0, FLOOR_TOP);
+        press(&mut app, KeyCode::KeyW);
+
+        let last = *ladder_run(&mut app, player, 120).last().unwrap();
+        let head = last.feet + 2.0 * H.y;
+
+        assert!(last.on_ladder, "Tavana dayanan oyuncu merdivende kalmalı");
+        assert!(
+            (head - ceiling_bottom).abs() < 0.05,
+            "Tırmanırken duvar çarpışması açık kalmalı: kafa y = {}, duvarın altı {}",
+            head,
+            ceiling_bottom
+        );
+    }
+
+    #[test]
+    fn test_ladder_plugin_walking_past_a_ladder_does_not_grab_or_slow_down() {
+        // Yalnız yön tuşu, sonra yön + aşağı: zeminde merdivenin önünden geçmek.
+        for extra in [None, Some(KeyCode::KeyS)] {
+            let (mut app, world) = ladder_plugin_scene();
+            let player = spawn_climber(&mut app, world, standing(), -40.0, FLOOR_TOP);
+            press(&mut app, KeyCode::KeyD);
+            if let Some(key) = extra {
+                press(&mut app, key);
+            }
+
+            let samples = ladder_run(&mut app, player, 60);
+            let last = *samples.last().unwrap();
+
+            assert!(
+                samples.iter().all(|s| !s.on_ladder),
+                "Ek tuş {:?}: yukarı basmadan merdivenin önünden geçen oyuncu tutunmamalı",
+                extra
+            );
+            assert!(
+                (last.pos.x - (-40.0 + 60.0 * CLIMB_STEP)).abs() < 1e-2,
+                "Ek tuş {:?}: oyuncu yürüme hızını korumalı, x beklenen {}, çıkan {}",
+                extra,
+                -40.0 + 60.0 * CLIMB_STEP,
+                last.pos.x
+            );
+        }
+    }
+
+    #[test]
+    fn test_ladder_plugin_no_roll_while_climbing() {
+        // Merdivenin dibinde asılı, ayakları yerde: is_grounded true olsa da roll başlamamalı.
+        let (mut app, world) = ladder_plugin_scene();
+        let player = spawn_climber(
+            &mut app,
+            world,
+            Player {
+                on_ladder: true,
+                is_grounded: true,
+                ..default()
+            },
+            0.0,
+            FLOOR_TOP + 0.01,
+        );
+        press(&mut app, KeyCode::ShiftLeft);
+
+        let samples = ladder_run(&mut app, player, 20);
+
+        assert!(
+            samples.iter().all(|s| !s.rolling),
+            "Merdivendeyken roll başlamamalı"
+        );
+        assert!(
+            samples.iter().all(|s| s.on_ladder),
+            "Roll tuşu merdiveni bıraktırmamalı"
+        );
+    }
+
+    #[test]
+    fn test_ladder_plugin_no_ledge_grab_while_climbing() {
+        // Sağ komşu sütunda 1..=5 satırlarında duvar (üst kenar y = 88). Oyuncu duvara
+        // dayalı (ön yüzü 0.1 px geride), ayakları üst kenarın 28 px altında, D basılı.
+        let run = |on_ladder: bool| {
+            let (mut app, world) = ladder_plugin_scene();
+            for row in 1..=5 {
+                spawn_wall(&mut app, LADDER_X + TILE, row as f32 * TILE);
+            }
+            let player = spawn_climber(
+                &mut app,
+                world,
+                Player {
+                    on_ladder,
+                    ..default()
+                },
+                LADDER_X + TILE / 2.0 - H.x - 0.1,
+                60.0,
+            );
+            press(&mut app, KeyCode::KeyD);
+            ladder_run(&mut app, player, 10)
+        };
+
+        assert!(
+            run(false).iter().any(|s| s.ledge),
+            "Kontrol: merdivende olmayan oyuncu bu duvarın kenarına tutunur"
+        );
+        let samples = run(true);
+        assert!(
+            samples.iter().all(|s| !s.ledge),
+            "Merdivendeyken kenara tutunma başlamamalı"
+        );
+        assert!(
+            samples.iter().all(|s| s.on_ladder),
+            "Yön tuşu merdiveni bıraktırmamalı"
+        );
     }
 
     // Layer'ın çocuğu olan (henüz evlat edinilmemiş) oyuncuda fizik beklemeli.

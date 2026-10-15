@@ -2,7 +2,7 @@
 name = "movement"
 version = "0.1.0"
 edition = "2024"
-description = "2D platformer player movement for Bevy: derived jump, one-way platforms, ledge grab, roll"
+description = "2D platformer player movement for Bevy: derived jump, one-way platforms, ledge grab, roll, ladders"
 
 [dependencies]
 bevy = "0.19.1"
