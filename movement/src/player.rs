@@ -4840,7 +4840,7 @@ mod tests {
     }
 
     #[test]
-    fn test_ladder_state_does_not_snap_x_into_a_wall_or_locked_door() {
+    fn test_ladder_state_does_not_snap_x_into_a_wall() {
         // Sol komşu sütunda engel (x -24..-8): x = 5'te kutu (x -7.8..17.8) boş,
         // sütun merkezinde (x -12.8..12.8) engele girer.
         let obstacles: [(&str, fn(&mut App, f32, f32), bool); 2] = [
