@@ -1392,7 +1392,7 @@ mod tests {
         );
     }
 
-    // Echo'ya bildirilecek ölçümler: cargo test jump_measurements -- --nocapture
+    // Salih'e bildirilecek ölçümler: cargo test jump_measurements -- --nocapture
     #[test]
     fn test_jump_measurements_report() {
         let mut app = jump_app();
@@ -2110,7 +2110,7 @@ mod tests {
         );
     }
 
-    // Echo'ya bildirilecek ölçüm: cargo test ledge_measurement -- --nocapture
+    // Salih'e bildirilecek ölçüm: cargo test ledge_measurement -- --nocapture
     #[test]
     fn test_ledge_measurement_climb_time() {
         let mut app = ledge_app();
@@ -4078,7 +4078,7 @@ mod tests {
         );
     }
 
-    // Echo'ya bildirilecek ölçüm: cargo test roll_measurement -- --nocapture
+    // Salih'e bildirilecek ölçüm: cargo test roll_measurement -- --nocapture
     #[test]
     fn test_roll_measurement_report() {
         let roll = roll_on_flat_ground(&[], 1.0);

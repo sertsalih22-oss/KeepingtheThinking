@@ -1,0 +1,31 @@
+# Roll: dikteyi yargıla (judge)
+
+- Tarih: 2026-10-10
+- Ajan: general-purpose alt ajan
+- Kaynak: Claude Code oturum kaydındaki Agent/SendMessage çağrısı; metin kişisel yollar ve level kısımları işaretlenerek kırpıldı, geri kalanı olduğu gibi
+
+---
+
+You are the JUDGE in a Maker-Checker-Teacher pipeline for a Rust + Bevy 0.19 2D platformer. Working directory: <repo> (Windows, PowerShell, branch `hareket-guncellemesi`). Read AGENTS.md first, especially the Teacher-mode rules: the learner (Mustafa, a Rust beginner who has already written closures, `Option::take()` state machines and a similar `player_ledge_climb` system in this file) types the core logic himself from numbered dictated steps; no multi-line code blocks may be given to him, only inline single-line fragments. You are strictly READ-ONLY: do not modify, create or delete any file in the repository; you may run `git status`, `git diff`, `cargo test` and `cargo check`.
+
+A coder agent just did a dry run of the dictation below for the second half of the roll mechanic and reported: steps 1-7 typed literally give 102 passed / 2 failed (the two `test_roll_plugin_*` tests), adding step 8 gives 104/104, and it restored `src/player.rs` byte-for-byte (SHA256 57369E615DF65844AF10E224D38A91814C898CA1350C815FC0D894CEB04D306A, `git status --short` empty, `cargo test` 75 passed / 29 failed). It gave these line numbers in the restored file: `pub fn player_roll(` at 771, the loop at 787, the `todo!` at 814, the chain marker block at 260-269 with `player_gravity_and_jump,` at 270.
+
+## The dictation to judge (inside the `for` loop of `player_roll`, after deleting the `todo!` line)
+1. Counters. `if player.roll_cooldown > 0.0 {`, inside subtract dt with `-=`, close. Same block for `player.roll_buffer`.
+2. Take the roll. `if let Some(mut roll) = player.roll.take() {` (with `mut`). Inside: `roll.elapsed += dt;` then `let time_up = roll.elapsed >= ROLL_TIME;`
+3. Where to stand. `let stand = if time_up {`, next line call `stand_up_position(` with four arguments in order `transform.translation.truncate()`, `player.half_size`, `roll.stand_half_size`, `&blocking`, close the paren with NO semicolon, then `} else {`, `None`, `};`
+4. Room to stand. `if let Some(stand_pos) = stand {`. Inside: `transform.translation.y = stand_pos.y;`, `player.half_size = roll.stand_half_size;`, `player.roll_cooldown = ROLL_COOLDOWN;`
+5. No room. `} else {`. Inside: `if time_up && player.move_dir != 0.0 {` containing `roll.dir = player.move_dir;`, close. Then `player.velocity.x = roll.dir * ROLL_SPEED;` then `player.roll = Some(roll);`. Close the else block. Then `continue;` after the else block's closing brace, as the last line inside the outer `if let`; then close the outer `if let`.
+6. Start guards. One `if` with four conditions joined by `||`, body `continue;`: `!player.is_grounded`, `player.ledge_climb.is_some()`, `player.roll_cooldown > 0.0`, `player.roll_buffer <= 0.0`.
+7. Start. `let dir = if player.move_dir != 0.0 { player.move_dir } else { player.facing };` then `let stand_half_size = player.half_size;` then `player.roll = Some(Roll { dir, elapsed: 0.0, stand_half_size });` (field-init shorthand) then `player.half_size = ROLL_HALF_SIZE;` then `transform.translation.y -= stand_half_size.y - ROLL_HALF_SIZE.y;` then `player.roll_buffer = 0.0;` then `player.velocity.x = dir * ROLL_SPEED;`
+8. Register. In `PlayerPlugin`, directly under the `Yuvarlanma / Zincire Ekleme` marker block and above `player_gravity_and_jump,`, add a new line `player_roll,`.
+
+## What to judge
+1. Repository state: confirm yourself that `git status --short` is empty, that no roll state-machine logic is present in `src/player.rs` (the `player_roll` loop body is only the marker and `todo!`, and `player_roll` is not in the plugin chain), and that `cargo test` gives 75 passed / 29 failed. Verify the quoted line numbers.
+2. Correctness of the dictation by reading (you cannot edit files): walk through each step against the marker rules A-D written in the `player_roll` zone, the `Roll` struct, the `Player` fields, the signature and body of `stand_up_position`, and the surrounding systems. Would the typed result be correct Rust and correct behaviour? Check argument order and types, the borrow situation with `Mut<Player>` and `Mut<Transform>`, whether `time_up` is still usable inside the `else`, and whether any step contradicts a marker rule or a test name/assertion you can find for it.
+3. Order and state bugs a reader could miss: e.g. does step 7 read `stand_half_size` before overwriting `half_size`; does step 4 leave `velocity.x` as intended; what happens on the step the roll starts (is elapsed 0 and is the player moved that same step by `player_physics_sweep`); does anything break if the learner places `continue;` inside the `else` block instead of after it (the coder says it still compiles and passes: decide whether that is harmful and why).
+4. Teachability: which steps are too large or ambiguous for a beginner when given as prose with only inline fragments? Suggest how to split or reword (in English; I will write the Turkish). Flag any term he has not met in this file (field-init shorthand, `if` as an expression assigned with `let`, `truncate()`).
+5. The planned "deliberate breaking" exercise after green: replace the take line with `if let Some(roll) = &mut player.roll {` and run `cargo check`. The coder reports that with the `player.roll = Some(roll);` line kept, rustc shows only E0308 (expected `Roll`, found `&mut Roll`) and never reaches the borrow check; with that line deleted it shows three E0502 errors ("cannot borrow `player` as immutable because it is also borrowed as mutable") at the reads of `player.half_size` and `player.move_dir`. Judge whether this is a good, unconfusing exercise for the lesson "why `take()`", and propose the exact minimal instruction to give (which line(s) to change so the learner sees E0502 directly), or a better sabotage if you see one. You may reason from the code; say clearly that you did not run it.
+
+## Report back (English, concise, findings first)
+Verdict line: APPROVE, APPROVE WITH FIXES, or REJECT. Then numbered findings by severity with file:line and the concrete rewording or fix. Then what you ran versus only read.

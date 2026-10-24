@@ -1,0 +1,104 @@
+# Keeping the Thinking: AI Agents Without Cognitive Offloading
+
+> A first-year CS student's protocol for building a Rust/Bevy game with AI agents without outsourcing the thinking, and the session logs that show it working.
+
+## The problem
+
+An AI agent can write working Rust in seconds. The code runs, and it feels like progress. But the struggle that builds understanding never happened. Weeks later the borrow checker objects, and you cannot fix code you never really wrote. You are no longer the engineer; you are a courier between the model and the compiler.
+
+I am a first-year computer engineering student building a Metroidvania/roguelite in Rust with Bevy. I wanted the speed of AI agents without that trade. This repository documents the protocol I use and the evidence that it works.
+
+## The protocol
+
+Two modes, chosen by the kind of work:
+
+- **Feature mode** (new mechanics): a Builder agent writes the plumbing and failing tests and leaves `todo!()` where the core logic goes. A Judge agent attacks those tests: are they real, or tautologies? A TechLead agent then teaches the logic and I write it.
+- **Polish mode** (tuning and fixes): I work with the TechLead agent directly, and it checks its own work in place of the Judge.
+
+```mermaid
+flowchart LR
+    Me["Me: architect, writes the core logic"]
+    TL["TechLead: mentor and judge"]
+    B["Builder: plumbing + failing tests, leaves todo!()"]
+    J["Judge: attacks the tests"]
+    R["Handover report"]
+
+    Me -->|goal| TL
+    TL -->|feature mode| B
+    B --> J
+    J -->|approved| TL
+    TL -->|explains, dictates or reviews| Me
+    Me -->|types the logic, tests go green| TL
+    TL --> R
+```
+
+**Rules that do not bend:**
+
+1. Agents never write core game logic: movement, combat, state machines. They write plumbing and tests.
+2. Tests are approved before implementation starts.
+3. A test cannot go green without code I typed myself.
+4. After it works, I break it on purpose and predict the compiler or test result before running it.
+5. No session ends without a handover report.
+
+Full write-up: [METHODOLOGY.md](METHODOLOGY.md). The mindset behind it: [docs/ANTI-BRAIN-ROT.md](docs/ANTI-BRAIN-ROT.md).
+
+## Evidence: the scaffolding comes off
+
+The goal is not to depend on the agents forever. Across sessions, the guidance gets thinner.
+
+| Session | Work | What I did | Guidance | Tests | Verification |
+| --- | --- | --- | --- | --- | --- |
+| Oct 3 | Arena door lock | Wrote the state switching with change detection; learned dereferencing (`*`) through a locker analogy | Dictation | 13 | |
+| Oct 5 | Room-scoped door lock | Spotted that the lock checked enemies globally, so unrelated rooms locked too; fixed with spatial scoping | Dictation | 26 | |
+| Oct 6 | Split a "god system" into an input → gravity → sweep pipeline | Wrote the split line by line, learning from compiler errors E0425 and E0308 | Dictation | 31 | |
+| Oct 10 | Jump, drop-through platforms, ledge climb, roll | Wrote the core logic; agents wrote the plumbing and tests | Dictation | 104 (from 31) | 62 deliberate mutations, all caught by tests; the Judge found a dead-end tunnel lock in the roll design |
+| Oct 12 | Roll cancel | Derived both cancel conditions from the rule myself; fixed my own wrong condition by asking why; predicted a sabotage outcome before running it | Thinned dictation | 108 | 7 deliberate mutations, all caught |
+| Oct 15 | Ladder climbing | Wrote the core logic as eight tasks (ladder search, top tiles, the state machine, four guards in other systems, the chain order); an inverted overlap filter was my bug, found by reading what five red tests had in common | Dictation | 177 | 115 deliberate mutations, all caught; the Judge found the player jittering at the ladder top from about 6.7% of start heights, now locked by a test that tries 82 start heights |
+
+The curve is not a straight line. The ladder was a bigger new feature than the roll cancel, so the dictation came back for it. Thinning is per task, not per calendar.
+
+Next step, from the Oct 12 report: I design the next small feature from scratch, and the TechLead only judges.
+
+Two bugs from the Oct 10 session show why the tests matter. An unparenthesized `2h / t * t` made gravity 14 times too weak: the type system accepted it, a test did not. And `timer - dt > 0` computed a value without updating the timer; again a test caught it.
+
+## What is in this repository
+
+```text
+├── README.md
+├── METHODOLOGY.md          # the protocol in full: roles, modes, rules, how the scaffolding comes off
+├── docs/
+│   └── ANTI-BRAIN-ROT.md   # why: competence illusion and the four rules against it
+├── .agents/                # the TechLead instructions and the real Builder/Judge prompts from the roll and ladder work (Turkish)
+├── reports/                # three real handover reports, sanitized, in English with the Turkish originals
+└── movement/               # the mobility code (jump, drop-through, ledge climb, roll, roll cancel, ladders), extracted with its tests
+```
+
+The module is extracted from a private project. Each snapshot commit names the private commit it came from; the original development log is in `reports/`. Run `cargo test` inside it to check the tests yourself.
+
+Test counts differ from the table above: the table counts the whole game, the module only the movement code. In the module: snapshot 1 has 50 passing and 29 failing (the roll logic is still `todo!()`), snapshot 2 has 79 passing, snapshot 3 has 83, snapshot 4 has 149.
+
+## Running the tests
+
+Requirements: Rust 1.85 or newer (edition 2024). Cargo pulls in Bevy 0.19.1; the first build takes a while.
+
+```sh
+cd movement
+cargo test
+cargo test measurement -- --nocapture   # prints the measured jump, gap and roll numbers
+```
+
+## Language
+
+Commit messages and the agent prompts in `.agents/` are in Turkish, my first language. They are kept as they were written. Everything else is in English.
+
+## What is not here
+
+The game itself is private and in development. A playable demo and a level design breakdown will follow.
+
+## In one sentence
+
+I use AI for plumbing and auditing, and keep the architecture and the core logic in my own hands.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
