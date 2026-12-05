@@ -1,5 +1,7 @@
 # Keeping the Thinking: AI Agents Without Cognitive Offloading
 
+[![CI](https://github.com/sertsalih22-oss/KeepingtheThinking/actions/workflows/ci.yml/badge.svg)](https://github.com/sertsalih22-oss/KeepingtheThinking/actions/workflows/ci.yml)
+
 > A first-year CS student's protocol for building a Rust/Bevy game with AI agents without outsourcing the thinking, and the session logs that show it working.
 
 ## The problem

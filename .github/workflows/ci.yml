@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: cargo test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: movement
+    steps:
+      - uses: actions/checkout@v5
+
+      # Needed to build Bevy on Linux: alsa-sys (audio), libudev-sys (gamepad input),
+      # wayland/xkbcommon (windowing and keyboard). All are located via pkg-config.
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: movement
+
+      - name: cargo test
+        run: cargo test --locked
