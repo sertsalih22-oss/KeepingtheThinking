@@ -19,8 +19,8 @@ Two modes, chosen by the kind of work:
 
 ```mermaid
 flowchart LR
-    Me["Me: architect, writes the core logic"]
-    TL["TechLead: mentor and judge"]
+    Me["Me: game design, writes the core logic"]
+    TL["TechLead: mentor, technical design, judge"]
     B["Builder: plumbing + failing tests, leaves todo!()"]
     J["Judge: attacks the tests"]
     R["Handover report"]
@@ -36,7 +36,7 @@ flowchart LR
 
 **Rules that do not bend:**
 
-1. Agents never write core game logic: movement, combat, state machines. They write plumbing and tests.
+1. Agents never write core game logic: movement, combat, state machines. They write plumbing and tests. This rule dates from Oct 6; the first two rows of the table below come from before it.
 2. Tests are approved before implementation starts.
 3. A test cannot go green without code I typed myself.
 4. After it works, I break it on purpose and predict the compiler or test result before running it.
@@ -50,8 +50,8 @@ The goal is not to depend on the agents forever. Across sessions, the guidance g
 
 | Session | Work | What I did | Guidance | Tests | Verification |
 | --- | --- | --- | --- | --- | --- |
-| Oct 3 | Arena door lock | Wrote the state switching with change detection; learned dereferencing (`*`) through a locker analogy | Dictation | 13 | |
-| Oct 5 | Room-scoped door lock | Spotted that the lock checked enemies globally, so unrelated rooms locked too; fixed with spatial scoping | Dictation | 26 | |
+| Oct 3 | Arena door lock | Built in an earlier setup where agents could still write code; who wrote which line was not recorded | Pre-protocol | 13 | |
+| Oct 5 | Room-scoped door lock | Spotted that the lock checked enemies globally, so unrelated rooms locked too. The fix was written before the protocol, so authorship is not separated | Pre-protocol | 26 | |
 | Oct 6 | Split a "god system" into an input → gravity → sweep pipeline | Wrote the split line by line, learning from compiler errors E0425 and E0308 | Dictation | 31 | |
 | Oct 10 | Jump, drop-through platforms, ledge climb, roll | Wrote the core logic; agents wrote the plumbing and tests | Dictation | 104 (from 31) | 62 deliberate mutations, all caught by tests; the Judge found a dead-end tunnel lock in the roll design |
 | Oct 12 | Roll cancel | Derived both cancel conditions from the rule myself; fixed my own wrong condition by asking why; predicted a sabotage outcome before running it | Thinned dictation | 108 | 7 deliberate mutations, all caught |
@@ -59,7 +59,7 @@ The goal is not to depend on the agents forever. Across sessions, the guidance g
 
 The curve is not a straight line. The ladder was a bigger new feature than the roll cancel, so the dictation came back for it. Thinning is per task, not per calendar.
 
-Next step, from the Oct 12 report: I design the next small feature from scratch, and the TechLead only judges.
+What the agents still own is the technical design. I make the game design calls and write the core logic, but the architecture, the system order and the shape of the state machines have mostly come from the TechLead and the Builder. That is the next piece of scaffolding to come off.
 
 Two bugs from the Oct 10 session show why the tests matter. An unparenthesized `2h / t * t` made gravity 14 times too weak: the type system accepted it, a test did not. And `timer - dt > 0` computed a value without updating the timer; again a test caught it.
 
@@ -99,7 +99,7 @@ The game itself is private and in development. A playable demo and a level desig
 
 ## In one sentence
 
-I use AI for plumbing and auditing, and keep the architecture and the core logic in my own hands.
+I use AI for plumbing, auditing and, so far, most of the technical design; the game design and the core logic stay in my hands.
 
 ## License
 
