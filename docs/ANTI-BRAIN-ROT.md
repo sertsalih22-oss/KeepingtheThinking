@@ -32,7 +32,7 @@ If I don't understand a piece of code, I break it first. Turn `&mut T` into `&T`
 ### 4. Hand over the grunt work, keep the soul
 
 - **Grunt work (AI does it):** aligning UI, loading fonts and sounds, window settings, boilerplate. Here the AI is a copy-paste assistant. I hand this off to buy time.
-- **Soul (I write it):** collision math, ECS query architecture, jump acceleration. Here the AI only mentors: "Don't write the code. Tell me step by step what logic I need to reset the jump in mid-air."
+- **Soul (I write it):** collision math, state transitions, jump acceleration. Here the AI only mentors: "Don't write the code. Tell me step by step what logic I need to reset the jump in mid-air."
 
 ---
 

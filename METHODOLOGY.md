@@ -12,8 +12,8 @@ So the agents get the plumbing and the checking. I keep the logic: movement, col
 
 | Role | Who | Does | Does not |
 | --- | --- | --- | --- |
-| Architect | Me | Decides what to build, writes the core logic, runs the game and judges the feel | Paste code I cannot explain |
-| TechLead | Agent | Runs the session, sends work to Builder and Judge, teaches the logic, writes the handover report | Write the core logic for me |
+| Game designer | Me | Makes the game design calls, writes the core logic, runs the game and judges the feel | Paste code I cannot explain |
+| TechLead | Agent | Runs the session, proposes most of the technical design (architecture, system order, the shape of the state machines), sends work to Builder and Judge, teaches the logic, writes the handover report | Write the core logic for me |
 | Builder | Subagent | Writes plumbing and tests; leaves `todo!()` where the core logic goes | Fill in the `todo!()` |
 | Judge | Subagent, read-only | Attacks the tests: are they real, or do they pass no matter what? Defends the architecture rules | Write code |
 
