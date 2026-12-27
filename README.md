@@ -56,10 +56,12 @@ The goal is not to depend on the agents forever. Across sessions, the guidance g
 | Oct 10 | Jump, drop-through platforms, ledge climb, roll | Wrote the core logic; agents wrote the plumbing and tests | Dictation | 104 (from 31) | 62 deliberate mutations, all caught by tests; the Judge found a dead-end tunnel lock in the roll design |
 | Oct 12 | Roll cancel | Derived both cancel conditions from the rule myself; fixed my own wrong condition by asking why; predicted a sabotage outcome before running it | Thinned dictation | 108 | 7 deliberate mutations, all caught |
 | Oct 15 | Ladder climbing | Wrote the core logic as eight tasks (ladder search, top tiles, the state machine, four guards in other systems, the chain order); an inverted overlap filter was my bug, found by reading what five red tests had in common | Dictation | 177 | 115 deliberate mutations, all caught; the Judge found the player jittering at the ladder top from about 6.7% of start heights, now locked by a test that tries 82 start heights |
+| Dec 23 | Two movement bugs: dropping through platforms while running, timers frozen while climbing | Guessed each cause from the symptom alone, then wrote both fixes; the first took three attempts | Symptom and red tests only | 551 (from 531) | The Judge found a wrong fix that passed every test; now locked by a test |
+| Dec 26 | Variable jump height | Designed the rules, wrote all of the logic, picked the gravity multiplier by playing | Rule list and test names, no dictation | 573 (from 551) | 30 deliberate mutations, all caught; two of them passed until two independent Judges (Opus and Gemini) found them |
 
-The curve is not a straight line. The ladder was a bigger new feature than the roll cancel, so the dictation came back for it. Thinning is per task, not per calendar.
+The curve is not a straight line. The ladder was a bigger new feature than the roll cancel, so the dictation came back for it. Thinning is per task, not per calendar. The game's test count also grew between Oct 15 and Dec 23 through combat and level work that is not shown here.
 
-What the agents still own is the technical design. I make the game design calls and write the core logic, but the architecture, the system order and the shape of the state machines have mostly come from the TechLead and the Builder. That is the next piece of scaffolding to come off.
+What the agents still own is the technical design. I make the game design calls and write the core logic, but the architecture, the system order and the shape of the state machines have mostly come from the TechLead and the Builder. That is the next piece of scaffolding to come off. Variable jump height (Dec 26) is the first step: the rules and the shape of the state were my design. The agents still wrote the tests, and the TechLead found a gap in a rule that an AI assistant had suggested and I had approved.
 
 Two bugs from the Oct 10 session show why the tests matter. An unparenthesized `2h / t * t` made gravity 14 times too weak: the type system accepted it, a test did not. And `timer - dt > 0` computed a value without updating the timer; again a test caught it.
 
@@ -71,13 +73,13 @@ Two bugs from the Oct 10 session show why the tests matter. An unparenthesized `
 ├── docs/
 │   └── ANTI-BRAIN-ROT.md   # why: competence illusion and the four rules against it
 ├── .agents/                # the TechLead instructions and the real Builder/Judge prompts from the roll and ladder work (Turkish)
-├── reports/                # three real handover reports, sanitized, in English with the Turkish originals
-└── movement/               # the mobility code (jump, drop-through, ledge climb, roll, roll cancel, ladders), extracted with its tests
+├── reports/                # five real handover reports, sanitized, in English with the Turkish originals
+└── movement/               # the mobility code (variable jump, drop-through, ledge climb, roll, roll cancel, ladders), extracted with its tests
 ```
 
 The module is extracted from a private project. Each snapshot commit names the private commit it came from; the original development log is in `reports/`. Run `cargo test` inside it to check the tests yourself.
 
-Test counts differ from the table above: the table counts the whole game, the module only the movement code. In the module: snapshot 1 has 50 passing and 29 failing (the roll logic is still `todo!()`), snapshot 2 has 79 passing, snapshot 3 has 83, snapshot 4 has 149.
+Test counts differ from the table above: the table counts the whole game, the module only the movement code. In the module: snapshot 1 has 50 passing and 29 failing (the roll logic is still `todo!()`), snapshot 2 has 79 passing, snapshot 3 has 83, snapshot 4 has 149, snapshot 5 (the two fixes) has 169, snapshot 6 (variable jump) has 189.
 
 ## Running the tests
 

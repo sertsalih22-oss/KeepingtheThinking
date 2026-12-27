@@ -60,7 +60,7 @@ Once the code works, TechLead gives me a sabotage task: change `iter_mut()` to `
 
 The compiler becomes the teacher. I learn why the code has the shape it has by watching what breaks when the shape changes.
 
-Mutation testing does the same thing for the tests: the Builder introduces small wrong changes into the logic, and every one must be caught by at least one test. In the Oct 10 session, 62 mutations were tried and all were caught; on Oct 12, 7 out of 7; in the Oct 15 ladder session, 115 out of 115.
+Mutation testing does the same thing for the tests: the Builder introduces small wrong changes into the logic, and every one must be caught by at least one test. In the Oct 10 session, 62 mutations were tried and all were caught; on Oct 12, 7 out of 7; in the Oct 15 ladder session, 115 out of 115; for variable jump height (Dec 26), 30 out of 30, two of them only after the Judges pointed out that the tests let them through.
 
 ## 7. The scaffolding comes off
 
@@ -70,7 +70,7 @@ The goal is to need less help over time, not to depend on the protocol forever. 
 | --- | --- | --- | --- |
 | Dictation | Dictates the logic line by line | Type it, fight the compiler, break it | Oct 3 to Oct 10; Oct 15 (ladder, a bigger new feature) |
 | Thinned dictation | Gives the rule, not the steps | Derive the conditions from the rule; ask when stuck | Oct 12: I built both roll-cancel conditions myself, made a wrong one, fixed it by asking why |
-| Self-design | Judges only | Design the feature from scratch | Next: variable jump height, built in the open in this repository |
+| Self-design | Checks the design, gives the rule list and the tests, asks questions; no dictation | Design the feature, write all of the logic | Dec 26: variable jump height. It was built in the private game, where I could feel the jump, and then extracted here |
 
 ## 8. Handover reports
 
@@ -93,5 +93,6 @@ The protocol does not make mistakes impossible. It makes them visible.
 
 - **Reports can be wrong.** The Oct 10 report said a 5-tile gap could not be crossed. It had not accounted for ledge grabbing. The Oct 12 report corrected it in place and said so.
 - **Tests catch what the type system does not.** An unparenthesized `2h / t * t` made gravity 14 times too weak; `timer - dt > 0` computed a value instead of updating the timer. Both compiled. Both were caught by tests, not by me.
+- **A design I approve can have gaps.** In the first rules for the variable jump, taking damage closed the jump state. An AI assistant had suggested that rule and I had approved it. A player hit during a short jump would have gone higher. The TechLead showed it with numbers before any code was written.
 - **The TechLead is wrong too.** In the ladder session it predicted the wrong failing test for two of the sabotages. Since then it reads the test setup before naming a test.
 - **It is slower.** Writing logic myself takes longer than accepting generated code. That is the cost, and it is the point.

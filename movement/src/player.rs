@@ -15,8 +15,8 @@ pub const PLAYER_BODY_SIZE: Vec2 = Vec2::new(2.0 * TILE, 4.0 * TILE);
 pub const PLAYER_HALF_SIZE: Vec2 = Vec2::new(0.8 * TILE, 1.9 * TILE);
 pub const JUMP_TIME_TO_APEX: f32 = 0.27;
 // Değişken zıplama: yükselirken tuş bırakıldıysa yerçekiminin çarpıldığı katsayı.
-// Geçici: değeri oyunda seçilecek.
-pub const JUMP_CUT_GRAVITY: f32 = 2.5;
+// 3,0 oyunda denenerek seçildi (26 Aralık 2026). En hızlı dokunuş 1,16 karo; 3,16'nın üstünde 1,11'in altına iner.
+pub const JUMP_CUT_GRAVITY: f32 = 3.0;
 // Zıplama tuşları.
 pub const JUMP_KEYS: [KeyCode; 3] = [KeyCode::Space, KeyCode::ArrowUp, KeyCode::KeyW];
 // Aşağı + zıplama ile platformdan inerken platformların yok sayıldığı süre (sn).
@@ -689,6 +689,7 @@ pub fn player_input(
         // değilse eski davranış: jump_buffer = 0.15.
         // =========================================================================
         let down_held = keyboard.pressed(KeyCode::KeyS) || keyboard.pressed(KeyCode::ArrowDown);
+        let jump_held = keyboard.any_pressed(JUMP_KEYS);
         if keyboard.just_pressed(KeyCode::Space)
             || keyboard.just_pressed(KeyCode::ArrowUp)
             || keyboard.just_pressed(KeyCode::KeyW)
@@ -700,6 +701,11 @@ pub fn player_input(
             }
         }
 
+        if let Some(jump) =  &mut player.jump{
+            if !jump_held{
+                jump.released = true;
+            }
+        }
         // =========================================================================
         // 🎯 [GÖREV: Değişken Zıplama / Bırakma - MUSTAFA'NIN SAHASI]
         // Sıra: 2/3 (önce 1/3: durum açılmadan işlenecek bir şey yoktur)
@@ -739,6 +745,7 @@ pub fn player_gravity_and_jump(
         if player.jump_buffer > 0.0 {
             player.jump_buffer -= dt;
         }
+        
         // =========================================================================
         // 🎯 [GÖREV: Tırmanışta ve Merdivende Sayaçlar - MUSTAFA'NIN SAHASI]
         // Girdi: player.ledge_climb, player.on_ladder, player.jump_buffer,
@@ -757,6 +764,7 @@ pub fn player_gravity_and_jump(
         // Doğrulama: cargo test test_frozen_timers_, sonra tam paket: cargo test
         // =========================================================================
         if player.ledge_climb.is_some() {
+            player.jump = None;
             continue; // tırmanırken konumu player_ledge_climb yönetir
         }
         // =========================================================================
@@ -803,15 +811,36 @@ pub fn player_gravity_and_jump(
         // Doğrulama: cargo test test_variable_jump_  (bu adımdan sonra 12 yeni test hâlâ
         //    kırmızı kalır: onlar 2/3 ve 3/3'ün işi)
         // =========================================================================
+        
         // Yuvarlanırken zıplama başlamaz; istek bekler, süresi dolmadan ayağa kalkılırsa çalışır.
         if player.is_grounded && player.jump_buffer > 0.0 && player.roll.is_none() {
+            player.jump = Some(Jump { released:false});
             player.velocity.y = player.jump_power;
             player.is_grounded = false;
             player.jump_buffer = 0.0;
         }
-        if !player.is_grounded {
-            player.velocity.y -= gravity * dt;
+
+        if player.velocity.y <= 0.0{
+            player.jump = None
         }
+        if !player.is_grounded {
+            if let Some(jump) = &player.jump {
+                if jump.released{
+                    player.velocity.y -= gravity *JUMP_CUT_GRAVITY * dt;
+                } else {
+                    player.velocity.y -= gravity * dt;
+                }
+            } else {
+                player.velocity.y -= gravity * dt;
+            }
+            
+        }
+        
+        
+        if player.is_grounded{
+            player.jump = None;
+        }
+        
     }
 }
 
@@ -1269,6 +1298,7 @@ pub fn player_ladder(
                 player.is_grounded = false;
                 player.jump_buffer = 0.0;
                 player.velocity = Vec2::new(0.0, player.climb_dir * LADDER_CLIMB_SPEED);
+                player.jump = None;
             }
             continue;
         }
@@ -1280,6 +1310,7 @@ pub fn player_ladder(
         if player.jump_buffer > 0.0 && player.climb_dir <= 0.0 {
             player.on_ladder = false;
             player.velocity.y = player.jump_power;
+            player.jump = Some(Jump { released: false});
             player.jump_buffer = 0.0;
             player.is_grounded = false;
             continue;
@@ -7367,7 +7398,7 @@ mod tests {
 
     // Kısa zıplamanın kabul sınırları (yalnız tap_is_a_short_jump ve one_step_press). Bırakılma
     // zıplamanın başladığı adımda da bir adım sonra da görülebilir: iki yazılış da bu aralıkta
-    // kalır. İkisi birden ancak JUMP_CUT_GRAVITY 2,23..2,54 arasındayken sığar; katsayı bunun
+    // kalır. Bugünkü yazılışta (bir adım sonra) JUMP_CUT_GRAVITY 2,23..3,16 arasındayken sığar; bunun
     // dışına çıkarsa bu iki testin sınırları Mustafa'nın kararıyla güncellenir.
     const SHORT_JUMP_MIN: f32 = 1.11 * TILE;
     const SHORT_JUMP_MAX: f32 = 1.5 * TILE;
