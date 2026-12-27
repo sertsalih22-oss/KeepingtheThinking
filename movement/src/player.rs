@@ -297,6 +297,8 @@ pub struct Player {
     pub climb_dir: f32,
     // true iken oyuncu merdivende: yerçekimi yok, hızını player_ladder yazar.
     pub on_ladder: bool,
+    // Platformdan iniş sürüyor: inişin başında açılır, yere basınca kapanır.
+    pub todown: bool,
 }
 
 impl Player {
@@ -328,6 +330,7 @@ impl Default for Player {
             facing: 1.0,
             climb_dir: 0.0,
             on_ladder: false,
+            todown: false,
             half_size: PLAYER_HALF_SIZE,
         }
     }
@@ -697,6 +700,29 @@ pub fn player_gravity_and_jump(
     let dt = time.delta_secs();
     let gravity = jump_gravity(JUMP_HEIGHT, JUMP_TIME_TO_APEX);
     for mut player in &mut query {
+        if player.drop_through_timer > 0.0 {
+            player.drop_through_timer -= dt;
+        }
+        if player.jump_buffer > 0.0 {
+            player.jump_buffer -= dt;
+        }
+        // =========================================================================
+        // 🎯 [GÖREV: Tırmanışta ve Merdivende Sayaçlar - MUSTAFA'NIN SAHASI]
+        // Girdi: player.ledge_climb, player.on_ladder, player.jump_buffer,
+        //        player.drop_through_timer, dt
+        // Sorun: Bu döngüdeki iki erken çıkış (kenara tırmanış ve merdiven) döngünün kalanını
+        //    atlıyor; atlanan kısımda iki sayacın zamanla azaltılması da var. player_input ise
+        //    sayaçları her durumda kuruyor. Oyunda: 0,3 sn'lik tırmanışın başında basılan zıplama
+        //    tampon süresinde sönmüyor, tırmanış bitince oyuncuyu zıplatıyor. Tırmanışta
+        //    S + Space ise tırmanış bitince oyuncuyu çıktığı platformdan hemen aşağı indiriyor.
+        // Kural: Oyuncu kenara tırmanırken ve merdivendeyken de jump_buffer ve drop_through_timer
+        //    zamanla azalmalı. Tampon süresi içinde biten bir tırmanışın sonunda hâlâ canlı olan
+        //    istek tırmanış bitince uygulanır (zıplama ya da inme); süresi geçmiş olan sönmüştür.
+        //    Yerçekimi ve zıplama bu iki durumda yine işlemez: konumu ve hızı player_ledge_climb
+        //    ile player_ladder yönetir. Sayaçlar normal yoldaki gibi yalnız pozitifken azalır;
+        //    sıfır olan (silinmiş) istek sıfır kalır (merdiven testleri bunun tam sıfır olduğuna bakar).
+        // Doğrulama: cargo test test_frozen_timers_, sonra tam paket: cargo test
+        // =========================================================================
         if player.ledge_climb.is_some() {
             continue; // tırmanırken konumu player_ledge_climb yönetir
         }
@@ -705,10 +731,11 @@ pub fn player_gravity_and_jump(
         // Sıra: 4/8
         // Girdi: player.on_ladder
         // Kural: Oyuncu merdivendeyken bu sistem ona hiç dokunmamalı: yerçekimi yok,
-        // zıplama yok, sayaçlar (jump_buffer, drop_through_timer) azalmaz. Döngünün
-        // kalanını bu oyuncu için atla. Merdivendeki oyuncunun hızını ve zıplama
-        // isteğini player_ladder yönetir.
-        // Doğrulama: cargo test ladder_guard_gravity
+        // zıplama yok. Tek istisna sayaçlar (jump_buffer, drop_through_timer): onlar
+        // merdivendeyken de azalır. Döngünün kalanını bu oyuncu
+        // için atla. Merdivendeki oyuncunun hızını ve zıplama isteğini player_ladder
+        // yönetir.
+        // Doğrulama: cargo test ladder_guard_gravity (sayaçlar: test_frozen_timers_ladder_)
         // =========================================================================
         if player.on_ladder { continue;} // merdivende hızı player_ladder yönetir.
         // =========================================================================
@@ -720,14 +747,9 @@ pub fn player_gravity_and_jump(
         if player.roll.is_some() {
             player.drop_through_timer = 0.0; // yuvarlanırken platformdan inilmez
         }
-        if player.drop_through_timer > 0.0 {
-            player.drop_through_timer -= dt;
-            if (player.drop_through_timer) > 0.0 {
-                player.is_grounded = false;
-            }
-        }
-        if player.jump_buffer > 0.0 {
-            player.jump_buffer -= dt;
+        if player.drop_through_timer > 0.0 && player.is_grounded {
+            player.is_grounded = false;
+            player.todown = true;
         }
         // Yuvarlanırken zıplama başlamaz; istek bekler, süresi dolmadan ayağa kalkılırsa çalışır.
         if player.is_grounded && player.jump_buffer > 0.0 && player.roll.is_none() {
@@ -860,6 +882,9 @@ pub fn player_physics_sweep(
         }
 
         player.is_grounded = is_grounded;
+        if player.is_grounded {
+            player.todown = false;
+        }
         player.velocity = new_vel;
 
         // Fark (delta) bul ve lokal transform'a ekle
@@ -937,7 +962,20 @@ pub fn player_ledge_climb(
         // merdivendeyken yeni tutunma başlamaz.
         // Doğrulama: cargo test ladder_guard_ledge
         // =========================================================================
-        if player.roll.is_some() || player.on_ladder{ // yuvarlanırken ve merdşvendeyken yeni tutunma başlamaz.
+        // =========================================================================
+        // 🎯 [GÖREV: Platformdan İnme / Koruma: Kenara Tutunma - MUSTAFA'NIN SAHASI]
+        // Girdi: player.drop_through_timer, tutunmayı engelleyen mevcut şartlar (aşağıdaki if)
+        // Sorun: Koşarken (A ya da D basılı) S + Space ile platformdan inilemiyor. Oyuncu ilk
+        //    adımda düşmeye başlar; artık havadadır, ayakları platformun üst yüzünün biraz
+        //    altındadır ve önündeki platform karosu bu fonksiyonun aradığı "kenar"dır. Tutunma
+        //    başlar, oyuncu 0,3 sn sonra aynı platformun üstüne geri konar. Yön tuşu yokken sorun
+        //    görünmez (hareket yönü sıfırsa tutunma aramaz).
+        // Kural: İnme isteği verilmiş oyuncu, düşüp kenarın erişiminden çıkana kadar yeni bir
+        //    kenara tutunmamalı. Süren tırmanışa ve başka oyunculara dokunma. Yön tuşu basılı ama
+        //    inme isteği yokken tutunma eskisi gibi çalışır. Bir süre sonra tutunma yeniden mümkün.
+        // Doğrulama: cargo test test_drop_ledge_
+        // =========================================================================
+        if player.roll.is_some() || player.on_ladder || player.todown { // yuvarlanırken ve merdşvendeyken yeni tutunma başlamaz.
             continue; // yuvarlanırken yeni tutunma başlamaz
         }
         if player.velocity.y > 0.0
@@ -5187,16 +5225,6 @@ mod tests {
                 grounded
             );
             assert_eq!(
-                s.jump_buffer, 0.1,
-                "Merdivende (yerde: {}) jump_buffer azalmamalı",
-                grounded
-            );
-            assert_eq!(
-                s.drop_timer, 0.1,
-                "Merdivende (yerde: {}) drop_through_timer azalmamalı",
-                grounded
-            );
-            assert_eq!(
                 s.grounded, grounded,
                 "Merdivende is_grounded'a dokunulmamalı"
             );
@@ -6385,5 +6413,888 @@ mod tests {
             resolve_overlaps(pos, half_size, std::iter::empty::<Rect>());
         assert!(!empty_pushed, "Should not be pushed up when no walls");
         assert_eq!(empty_pos, pos, "Position should not change when no walls");
+    }
+
+    // ---- Platformdan inme + kenara tutunma: gerçek PlayerPlugin zinciri
+    //
+    // Mevcut test_drop_* testleri player_ledge_climb zincirde değilken, test_ledge_* testleri
+    // inme olmadan koşar. Bu testler ikisini birlikte, gerçek PlayerPlugin zincirinde
+    // (player_input -> ... -> player_physics_sweep -> player_ledge_climb) koşturur.
+    // Ortak ön ek: test_drop_ledge_ (cargo test test_drop_ledge_)
+
+    // Platform sırası x = -3..=3 karo (7 karo): kenarlar x = -56 ve x = 56. Altında duvar zemin.
+    const DROP_LEDGE_PLATFORM_EDGE: f32 = 3.5 * TILE;
+
+    fn drop_ledge_scene() -> (App, Entity) {
+        let (mut app, world) = ladder_plugin_app();
+        spawn_floor(&mut app, -20, 20, 0.0);
+        for col in -3..=3 {
+            spawn_platform(&mut app, col as f32 * TILE, PLATFORM_Y);
+        }
+        (app, world)
+    }
+
+    // Durgun halden `height` px düşmenin süresi (sn).
+    fn drop_ledge_fall_time(height: f32) -> f32 {
+        (2.0 * height / jump_gravity(JUMP_HEIGHT, JUMP_TIME_TO_APEX)).sqrt()
+    }
+
+    // İnme süresi + `height` px düşüş, iki kat payla (adım). Oyuncu bu sürede iniş yapmış olmalı.
+    fn drop_ledge_steps(height: f32) -> usize {
+        (2.0 * (DROP_THROUGH_TIME + drop_ledge_fall_time(height)) / FIXED_DT).ceil() as usize
+    }
+
+    // Oyuncu platformda ayakta, `keys` (yön + aşağı) basılı; Space aynı adımda basılır
+    // (inme isteği). `steps` adım koşturur, her adımın örneğini döndürür.
+    fn drop_ledge_run(
+        app: &mut App,
+        world: Entity,
+        x: f32,
+        keys: [KeyCode; 2],
+        steps: usize,
+    ) -> Vec<LadderSample> {
+        let player = spawn_climber(app, world, standing(), x, PLATFORM_TOP);
+        for key in keys {
+            press(app, key);
+        }
+        press(app, KeyCode::Space);
+        ladder_run(app, player, steps)
+    }
+
+    // Gidilen yöndeki platform kenarına `distance` px kala başlangıç x'i.
+    fn drop_ledge_start_x(dir: f32, distance: f32) -> f32 {
+        dir * (DROP_LEDGE_PLATFORM_EDGE - distance)
+    }
+
+    // Kenara yakın ve uzak, karo sınırında ve karo ortasında başlangıçlar (kenara kalan px).
+    const DROP_LEDGE_DISTANCES: [f32; 8] = [3.0, 9.5, 20.0, 31.7, 56.0, 77.3, 96.0, 108.0];
+
+    // Hiçbir adımda tutunma başlamamalı. Başlarsa adım numarası ve o adımdaki ayak y'si mesajda.
+    fn assert_drop_ledge_never_grabs(samples: &[LadderSample], what: &str) {
+        let grab = samples.iter().position(|s| s.ledge);
+        assert!(
+            grab.is_none(),
+            "{}: tutunma {}. adımda başladı, ayak y = {:.2}",
+            what,
+            grab.map_or(0, |step| step + 1),
+            grab.map_or(0.0, |step| samples[step].feet)
+        );
+    }
+
+    // Yön tuşu basılıyken inme isteği: oyuncu hiçbir adımda tutunmamalı ve zemine inmeli.
+    fn assert_drop_ledge_descends(dir_key: KeyCode, down_key: KeyCode, dir: f32) {
+        let steps = drop_ledge_steps(PLATFORM_TOP - FLOOR_TOP);
+        for distance in DROP_LEDGE_DISTANCES {
+            let x = drop_ledge_start_x(dir, distance);
+            let (mut app, world) = drop_ledge_scene();
+            let samples = drop_ledge_run(&mut app, world, x, [dir_key, down_key], steps);
+
+            assert_drop_ledge_never_grabs(
+                &samples,
+                &format!(
+                    "{:?} + {:?} basılıyken inme isteği kenara tutunmayla iptal edildi: başlangıç x {:.1} (kenara {:.1} px)",
+                    dir_key, down_key, x, distance
+                ),
+            );
+            let last = samples.last().unwrap();
+            assert!(
+                last.grounded && (last.feet - FLOOR_TOP).abs() < 0.1,
+                "{:?} + {:?} basılıyken inme isteği oyuncuyu platformun altındaki zemine indirmeli: başlangıç x {:.1}, son ayak y {:.2} (zemin {}, platform {}), yerde {}",
+                dir_key,
+                down_key,
+                x,
+                last.feet,
+                FLOOR_TOP,
+                PLATFORM_TOP,
+                last.grounded
+            );
+        }
+    }
+
+    #[test]
+    fn test_drop_ledge_right_held_drops_through_platform_to_floor() {
+        assert_drop_ledge_descends(KeyCode::KeyD, KeyCode::KeyS, 1.0);
+    }
+
+    #[test]
+    fn test_drop_ledge_left_held_drops_through_platform_to_floor() {
+        assert_drop_ledge_descends(KeyCode::KeyA, KeyCode::KeyS, -1.0);
+    }
+
+    #[test]
+    fn test_drop_ledge_arrow_keys_drop_through_platform_to_floor() {
+        // Aynı kural ok tuşlarıyla (yön oku + aşağı ok + Space).
+        assert_drop_ledge_descends(KeyCode::ArrowRight, KeyCode::ArrowDown, 1.0);
+        assert_drop_ledge_descends(KeyCode::ArrowLeft, KeyCode::ArrowDown, -1.0);
+    }
+
+    #[test]
+    fn test_drop_ledge_direction_held_lands_on_lower_platform() {
+        // 5 tile aşağıda ikinci platform sırası (üst kenar y = 88): oyuncu ona inmeli,
+        // ilk platforma geri çıkmamalı. Alt sıra geniş: yürüyen oyuncu inerken kenardan taşmasın.
+        let lower_top = PLATFORM_TOP - 5.0 * TILE;
+        let steps = drop_ledge_steps(5.0 * TILE);
+        for (key, dir) in [(KeyCode::KeyD, 1.0), (KeyCode::KeyA, -1.0)] {
+            for distance in [9.5, 31.7, 77.3] {
+                let x = drop_ledge_start_x(dir, distance);
+                let (mut app, world) = drop_ledge_scene();
+                for col in -10..=10 {
+                    spawn_platform(&mut app, col as f32 * TILE, PLATFORM_Y - 5.0 * TILE);
+                }
+                let samples = drop_ledge_run(&mut app, world, x, [key, KeyCode::KeyS], steps);
+
+                assert_drop_ledge_never_grabs(
+                    &samples,
+                    &format!(
+                        "{:?} basılıyken inme isteği kenara tutunmayla iptal edildi (alt platform sahnesi, başlangıç x {:.1})",
+                        key, x
+                    ),
+                );
+                let last = samples.last().unwrap();
+                assert!(
+                    last.grounded && (last.feet - lower_top).abs() < 0.1,
+                    "{:?} basılıyken oyuncu alt platforma inmeli (y ~ {}), başlangıç x {:.1}, son ayak y {:.2}",
+                    key,
+                    lower_top,
+                    x,
+                    last.feet
+                );
+            }
+        }
+    }
+
+    // ---- Kontroller: bunlar düzeltmeden önce de, sonra da yeşil olmalı.
+
+    #[test]
+    fn test_drop_ledge_control_without_direction_drops_to_floor() {
+        // Yön tuşu yokken inme bugün de çalışıyor: kural tutunmayı değil,
+        // yalnız inme isteğini ilgilendirir.
+        let steps = drop_ledge_steps(PLATFORM_TOP - FLOOR_TOP);
+        let (mut app, world) = drop_ledge_scene();
+        let player = spawn_climber(&mut app, world, standing(), 8.0, PLATFORM_TOP);
+        press(&mut app, KeyCode::KeyS);
+        press(&mut app, KeyCode::Space);
+        let samples = ladder_run(&mut app, player, steps);
+
+        assert!(samples.iter().all(|s| !s.ledge), "Yön yokken tutunma başlamamalı");
+        let last = samples.last().unwrap();
+        assert!(
+            last.grounded && (last.feet - FLOOR_TOP).abs() < 0.1,
+            "Yön tuşu yokken oyuncu zemine inmeli, son ayak y {:.2}",
+            last.feet
+        );
+    }
+
+    // Aynı yön tuşu, inme isteği yok: 5 tile yükseklikteki platform sırasının kenarına zıplayan
+    // oyuncu hâlâ tutunur. Sahne test_ledge_platform_edge_is_climbed ile aynı; gerçek zincir ve
+    // gerçek tuşlarla (D + Space).
+    fn drop_ledge_jump_scene(drop_through_timer: f32) -> (App, Entity, Entity) {
+        let (mut app, world) = ladder_plugin_app();
+        spawn_floor(&mut app, -8, 12, 0.0);
+        for col in 0..4 {
+            spawn_platform(
+                &mut app,
+                BLOCK_LEFT + TILE / 2.0 + col as f32 * TILE,
+                5.0 * TILE,
+            );
+        }
+        let state = Player {
+            is_grounded: true,
+            drop_through_timer,
+            ..default()
+        };
+        let player = spawn_climber(&mut app, world, state, BESIDE_BLOCK - 24.0, FLOOR_TOP);
+        (app, world, player)
+    }
+
+    // Tutunma bitince ilk örnek: oyuncu platformun üstünde ayakta olmalı.
+    fn assert_drop_ledge_climb_ends_on_platform(samples: &[LadderSample], what: &str) {
+        let climb_end = samples.iter().rposition(|s| s.ledge);
+        assert!(
+            climb_end.is_some(),
+            "{}: platform kenarına tutunma çalışmaya devam etmeli",
+            what
+        );
+        let after = samples[climb_end.unwrap() + 1];
+        assert!(
+            after.grounded && (after.feet - (5.0 * TILE + FLOOR_TOP)).abs() < 0.1,
+            "{}: tutunan oyuncu platformun üstünde ayakta olmalı, ayak y {:.2}",
+            what,
+            after.feet
+        );
+    }
+
+    #[test]
+    fn test_drop_ledge_control_jump_with_direction_still_grabs_platform_edge() {
+        let (mut app, _world, player) = drop_ledge_jump_scene(0.0);
+        press(&mut app, KeyCode::KeyD);
+        press(&mut app, KeyCode::Space);
+        let samples = ladder_run(&mut app, player, 150);
+
+        assert_drop_ledge_climb_ends_on_platform(&samples, "Yön tuşu basılı, inme isteği yok");
+    }
+
+    #[test]
+    fn test_drop_ledge_control_expired_drop_request_does_not_block_the_grab() {
+        // Biten inme isteğinin sayacı sıfırda durmaz: son adımda azalıp eksiye geçer ve öyle kalır
+        // (player_gravity_and_jump yalnız pozitif sayacı azaltır). Bu artık "istek yok" demektir.
+        let residue = DROP_THROUGH_TIME - (DROP_THROUGH_TIME / FIXED_DT).ceil() * FIXED_DT;
+        assert!(residue < 0.0, "Kurulum: biten sayaç eksiye geçer");
+        let (mut app, _world, player) = drop_ledge_jump_scene(residue);
+        press(&mut app, KeyCode::KeyD);
+        press(&mut app, KeyCode::Space);
+        let samples = ladder_run(&mut app, player, 150);
+
+        assert_drop_ledge_climb_ends_on_platform(&samples, "Biten inme isteğinin artığı eksi sayaç");
+    }
+
+    #[test]
+    fn test_drop_ledge_grab_works_again_after_the_drop() {
+        // İnen oyuncu (yön basılı) zemine varır, S'yi bırakıp zıplar: önündeki 6 tile'lık
+        // duvarın kenarına tutunabilmeli. Tutunma inmeden sonra kalıcı olarak kapanmamalı.
+        for (key, dir) in [(KeyCode::KeyD, 1.0), (KeyCode::KeyA, -1.0)] {
+            let (mut app, world) = drop_ledge_scene();
+            for col in 13..=16 {
+                for row in 1..=6 {
+                    spawn_wall(&mut app, dir * col as f32 * TILE, row as f32 * TILE);
+                }
+            }
+            let player = spawn_climber(
+                &mut app,
+                world,
+                standing(),
+                drop_ledge_start_x(dir, 31.7),
+                PLATFORM_TOP,
+            );
+            press(&mut app, key);
+            press(&mut app, KeyCode::KeyS);
+            press(&mut app, KeyCode::Space);
+
+            // Zemine in ve duvara dayan.
+            let wall_face = dir * (13.0 * TILE - TILE / 2.0);
+            let limit = 2 * drop_ledge_steps(PLATFORM_TOP - FLOOR_TOP) + 200;
+            let mut arrived = false;
+            let mut step = 0;
+            for _ in 0..limit {
+                let s = ladder_step(&mut app, player);
+                step += 1;
+                assert!(
+                    !s.ledge,
+                    "{:?} basılıyken inme isteği kenara tutunmayla iptal edildi: tutunma {}. adımda başladı, ayak y = {:.2}",
+                    key, step, s.feet
+                );
+                if s.grounded && (s.feet - FLOOR_TOP).abs() < 0.1 && (wall_face - s.pos.x).abs() <= H.x + 0.5 {
+                    arrived = true;
+                    break;
+                }
+            }
+            assert!(arrived, "{:?}: oyuncu zemine inip duvara varamadı", key);
+
+            // Aşağıyı bırak, zıpla.
+            release(&mut app, KeyCode::KeyS);
+            release(&mut app, KeyCode::Space);
+            press(&mut app, KeyCode::Space);
+            let samples = ladder_run(&mut app, player, 150);
+            let climb_end = samples.iter().rposition(|s| s.ledge);
+            assert!(
+                climb_end.is_some(),
+                "{:?}: inme bittikten sonra, zemine varıp zıplayan oyuncu duvar kenarına tutunabilmeli",
+                key
+            );
+            let after = samples[climb_end.unwrap() + 1];
+            assert!(
+                after.grounded && (after.feet - (6.0 * TILE + FLOOR_TOP)).abs() < 0.1,
+                "{:?}: tutunan oyuncu duvarın üstünde ayakta olmalı, ayak y {:.2}",
+                key,
+                after.feet
+            );
+        }
+    }
+
+    #[test]
+    fn test_drop_ledge_control_climb_in_progress_finishes_despite_a_drop_request() {
+        // Tırmanışın ortasında S + Space basılır: tırmanış ne donmalı ne kesilmeli, LEDGE_CLIMB_TIME
+        // içinde platformun üstünde bitmeli. Bitişten SONRA ne olacağı bu testin konusu değil.
+        let (mut app, _world, player) = drop_ledge_jump_scene(0.0);
+        press(&mut app, KeyCode::KeyD);
+        press(&mut app, KeyCode::Space);
+        let mut started = false;
+        for _ in 0..150 {
+            if ladder_step(&mut app, player).ledge {
+                started = true;
+                break;
+            }
+        }
+        assert!(started, "Kurulum: tutunma başlamalı");
+
+        release(&mut app, KeyCode::Space);
+        press(&mut app, KeyCode::KeyS);
+        press(&mut app, KeyCode::Space);
+        let climb_steps = (LEDGE_CLIMB_TIME / FIXED_DT).ceil() as usize;
+        let samples = ladder_run(&mut app, player, climb_steps + 3);
+
+        let end = samples.iter().find(|s| !s.ledge);
+        assert!(
+            end.is_some(),
+            "Tırmanış sürerken basılan inme isteği tırmanışı dondurdu: {} adım boyunca tırmanış bitmedi",
+            climb_steps + 3
+        );
+        let end = end.unwrap();
+        assert!(
+            end.grounded && (end.feet - (5.0 * TILE + FLOOR_TOP)).abs() < 0.1,
+            "Tırmanış sürerken basılan inme isteği tırmanışı kesti: tırmanış bitince oyuncu platformun üstünde ayakta olmalı, ayak y {:.2}, yerde {}",
+            end.feet,
+            end.grounded
+        );
+    }
+
+    // Havada, kenarın hemen yanında (göğüs hizası) duran ikinci oyuncunun sahnesi. `dropper`:
+    // None = tek oyuncu; Some(true) = inme isteğiyle platformda duran bir oyuncu ÖNCE doğar
+    // (sorguda önce gelir); Some(false) = SONRA doğar. Atlayan oyuncunun adım örneklerini döndürür.
+    fn drop_ledge_hook_run(dropper: Option<bool>) -> Vec<LadderSample> {
+        let (mut app, world) = ladder_plugin_app();
+        spawn_floor(&mut app, -20, 20, 0.0);
+        for col in -12..=-7 {
+            spawn_platform(&mut app, col as f32 * TILE, PLATFORM_Y);
+        }
+        for col in 0..4 {
+            spawn_platform(
+                &mut app,
+                BLOCK_LEFT + TILE / 2.0 + col as f32 * TILE,
+                5.0 * TILE,
+            );
+        }
+        // Girdiden gelmeyen istek: yalnız sayaç kurulu.
+        let spawn_dropper = |app: &mut App| {
+            let state = Player {
+                is_grounded: true,
+                drop_through_timer: DROP_THROUGH_TIME,
+                ..default()
+            };
+            spawn_climber(app, world, state, -150.0, PLATFORM_TOP);
+        };
+        if dropper == Some(true) {
+            spawn_dropper(&mut app);
+        }
+        let jumper = spawn_climber(
+            &mut app,
+            world,
+            Player::default(),
+            BESIDE_BLOCK,
+            5.0 * TILE + FLOOR_TOP - TILE,
+        );
+        if dropper == Some(false) {
+            spawn_dropper(&mut app);
+        }
+        press(&mut app, KeyCode::KeyD);
+        ladder_run(&mut app, jumper, 150)
+    }
+
+    #[test]
+    fn test_drop_ledge_dropping_player_does_not_stop_other_players_from_grabbing() {
+        // Aynı döngüde iki oyuncu: biri inme isteğiyle platformda, öbürü inme isteği olmadan
+        // platform kenarının yanında havada. İnen oyuncunun koruması öbürünün tutunmasını
+        // engellememeli ve geciktirmemeli: tutunma, inen oyuncusuz sahneyle aynı adımda başlar.
+        // İki doğuş sırası da denenir (sorgu sırası döngüde hangisinin önce işleneceğini belirler).
+        let alone = drop_ledge_hook_run(None);
+        let alone_grab = alone.iter().position(|s| s.ledge);
+        assert!(alone_grab.is_some(), "Kurulum: yalnız başına oyuncu kenara tutunmalı");
+
+        for (order, dropper) in [("inen oyuncu önce doğdu", true), ("inen oyuncu sonra doğdu", false)] {
+            let samples = drop_ledge_hook_run(Some(dropper));
+            let first_grab = samples.iter().position(|s| s.ledge);
+            assert_eq!(
+                first_grab, alone_grab,
+                "{}: inme isteği olan oyuncu başka oyuncunun tutunmasını engelledi ya da geciktirdi (tutunma adımı: yalnızken {:?}, birlikteyken {:?})",
+                order, alone_grab, first_grab
+            );
+            assert_drop_ledge_climb_ends_on_platform(
+                &samples,
+                &format!("{}: inme isteği olmayan ikinci oyuncu", order),
+            );
+        }
+    }
+
+    // ---- Tırmanışta ve merdivende sayaçlar
+    //
+    // Karar (b): kenara tırmanışta ve merdivende jump_buffer ile drop_through_timer işlemeye devam
+    // eder. Basış, tampon süresi içinde biterse zıplatır / indirir; süre geçtiyse söner.
+    // Ortak ön ek: test_frozen_timers_ (cargo test test_frozen_timers_)
+    //
+    // Kenara tırmanış gerçek PlayerPlugin zincirinde sınanır. Merdiven için zincirde gözlenebilir
+    // bir hata yoktur (player_ladder, player_gravity_and_jump'tan önce koşar ve merdivendeki
+    // oyuncunun iki sayacını da zaten sıfırlar ya da tüketir), bu yüzden merdiven yalnız
+    // player_gravity_and_jump tek başına sınanır.
+
+    // player_input'taki zıplama tamponu (jump_buffer = 0.15) gövdede literal olarak yazılı
+    // ve sabiti yok. Burada sabite çevirmiyoruz: bu
+    // testler üretim koduna dokunmaz ve literali değiştirmek bu parçanın işi değil. Tek yerde,
+    // bu sabitte tutuluyor; literal değişirse yalnız burası güncellenir.
+    const FROZEN_JUMP_BUFFER: f32 = 0.15;
+
+    // Sınırdan en az bu kadar adım uzak basışlar sınanır: adım ve sayaç yuvarlaması sınırı
+    // kaydırsa bile sonuç değişmesin.
+    const FROZEN_SAFE_STEPS: f32 = 3.0;
+
+    #[derive(Clone, Copy, Debug)]
+    enum FrozenSpot {
+        // 5 tile yükseklikte 4 tile'lık platform: kenarına zıplayıp tutunulur.
+        PlatformEdge,
+        // 6 tile'lık duvar bloğu: dibinden zıplayıp tutunulur.
+        WallTop,
+    }
+
+    impl FrozenSpot {
+        // Tırmanış bitince oyuncunun ayakta duracağı yüzeyin üst kenarı (ayak y).
+        fn top(self) -> f32 {
+            match self {
+                FrozenSpot::PlatformEdge => 5.0 * TILE + FLOOR_TOP,
+                FrozenSpot::WallTop => 6.0 * TILE + FLOOR_TOP,
+            }
+        }
+    }
+
+    fn frozen_scene(spot: FrozenSpot) -> (App, Entity) {
+        let (mut app, world) = ladder_plugin_app();
+        spawn_floor(&mut app, -8, 12, 0.0);
+        let start_x = match spot {
+            FrozenSpot::PlatformEdge => {
+                for col in 0..4 {
+                    spawn_platform(
+                        &mut app,
+                        BLOCK_LEFT + TILE / 2.0 + col as f32 * TILE,
+                        5.0 * TILE,
+                    );
+                }
+                BESIDE_BLOCK - 24.0
+            }
+            FrozenSpot::WallTop => {
+                spawn_block(&mut app, 6, spawn_wall);
+                BESIDE_BLOCK
+            }
+        };
+        let player = spawn_climber(&mut app, world, standing(), start_x, FLOOR_TOP);
+        (app, player)
+    }
+
+    // Tırmanışın sürdüğü adım sayısı.
+    fn frozen_climb_steps() -> usize {
+        (LEDGE_CLIMB_TIME / FIXED_DT).ceil() as usize
+    }
+
+    // Tırmanışın `j`. adımında (1 = tutunmadan sonraki ilk adım) yazılan isteğin sayacı, tırmanıştan
+    // sonraki ilk adımda (karar adımı: oyuncu ayakta, zıplama / inme o adımda verilir) kaç kez
+    // azalmış olur. Basış adımı ve karar adımı dahil. Tırmanış son adımında (j = climb_steps) 2.
+    fn frozen_decrements_at_decision(j: usize) -> usize {
+        frozen_climb_steps() + 2 - j
+    }
+
+    // `window` sürelik bir isteğin karar adımında kaç adım payla yaşadığı: pozitifse hâlâ canlı
+    // (zıplatır / indirir), negatifse sönmüş.
+    fn frozen_margin(window: f32, j: usize) -> f32 {
+        window / FIXED_DT - frozen_decrements_at_decision(j) as f32
+    }
+
+    // Sınırdan uzak, kesin sönmüş basışlar (tırmanışın erken adımları).
+    fn frozen_early_presses(window: f32) -> Vec<usize> {
+        let early: Vec<usize> = (1..=frozen_climb_steps())
+            .filter(|&j| frozen_margin(window, j) <= -FROZEN_SAFE_STEPS)
+            .collect();
+        assert!(!early.is_empty(), "Kurulum: sınırdan uzak erken basış kalmadı");
+        early
+    }
+
+    // Sınırdan uzak, kesin canlı basışlar (tırmanışın son adımları).
+    fn frozen_late_presses(window: f32) -> Vec<usize> {
+        let late: Vec<usize> = (1..=frozen_climb_steps())
+            .filter(|&j| frozen_margin(window, j) >= FROZEN_SAFE_STEPS)
+            .collect();
+        assert!(!late.is_empty(), "Kurulum: sınırdan uzak geç basış kalmadı");
+        late
+    }
+
+    struct FrozenRun {
+        spot: FrozenSpot,
+        // Her adımdan sonraki örnek (samples[i] = i + 1. adım).
+        samples: Vec<LadderSample>,
+        // Adım numaraları 1'den başlar.
+        grab: usize,  // tutunmanın başladığı adım
+        press: usize, // isteğin yazıldığı adım
+        end: usize,   // tırmanışın bittiği adım (ilk ledge = false örneği)
+        j: usize,     // basışın tırmanıştaki sırası
+    }
+
+    impl FrozenRun {
+        // Tırmanıştan sonra yüzeyin üstüne ilk çıkılan adım.
+        fn jump_step(&self) -> Option<usize> {
+            self.samples
+                .iter()
+                .enumerate()
+                .skip(self.end)
+                .find(|(_, s)| s.feet > self.spot.top() + 0.5)
+                .map(|(i, _)| i + 1)
+        }
+
+        // Tırmanıştan sonra yüzeyin altına ilk inilen adım.
+        fn drop_step(&self) -> Option<usize> {
+            self.samples
+                .iter()
+                .enumerate()
+                .skip(self.end)
+                .find(|(_, s)| s.feet < self.spot.top() - 0.1)
+                .map(|(i, _)| i + 1)
+        }
+
+        fn when(&self) -> String {
+            format!(
+                "{:?}: basış {}. adım (tırmanışın {}. adımı; tırmanış {}. adımda başladı, {}. adımda bitti)",
+                self.spot, self.press, self.j, self.grab, self.end
+            )
+        }
+    }
+
+    // Oyuncu D + Space ile kenara zıplayıp tutunur; tutunma başlayınca tuşlar bırakılır. Tırmanışın
+    // `j`. adımında yeni bir Space basışı (`down` ise S ile birlikte) yazılır. Tırmanış bittikten
+    // sonra 30 adım daha koşulur. `j` = tırmanış adım sayısı + 1 ise basış tırmanıştan hemen sonra.
+    fn frozen_run(spot: FrozenSpot, j: usize, down: bool) -> FrozenRun {
+        let (mut app, player) = frozen_scene(spot);
+        press(&mut app, KeyCode::KeyD);
+        press(&mut app, KeyCode::Space);
+        let mut samples: Vec<LadderSample> = Vec::new();
+        while !samples.last().is_some_and(|s| s.ledge) {
+            assert!(
+                samples.len() < 150,
+                "Kurulum: {:?}: oyuncu 150 adımda kenara tutunamadı",
+                spot
+            );
+            samples.push(ladder_step(&mut app, player));
+        }
+        let grab = samples.len();
+        release(&mut app, KeyCode::KeyD);
+        release(&mut app, KeyCode::Space);
+        for _ in 1..j {
+            samples.push(ladder_step(&mut app, player));
+        }
+        assert_eq!(
+            samples.last().unwrap().ledge,
+            j <= frozen_climb_steps(),
+            "Kurulum: {:?}: basıştan önceki adımda tırmanış beklenen durumda değil (j = {})",
+            spot,
+            j
+        );
+        let press_step = samples.len() + 1;
+        if down {
+            press(&mut app, KeyCode::KeyS);
+        }
+        press(&mut app, KeyCode::Space);
+        for _ in 0..frozen_climb_steps() + 31 {
+            samples.push(ladder_step(&mut app, player));
+        }
+        let end = samples
+            .iter()
+            .skip(grab)
+            .position(|s| !s.ledge)
+            .map(|i| i + grab + 1);
+        assert!(end.is_some(), "{:?}: tırmanış hiç bitmedi (j = {})", spot, j);
+        let end = end.unwrap();
+        assert!(
+            samples.len() >= end + 30,
+            "Kurulum: tırmanıştan sonra en az 30 adım izlenmeli"
+        );
+        FrozenRun {
+            spot,
+            samples,
+            grab,
+            press: press_step,
+            end,
+            j,
+        }
+    }
+
+    const FROZEN_SPOTS: [FrozenSpot; 2] = [FrozenSpot::PlatformEdge, FrozenSpot::WallTop];
+
+    #[test]
+    fn test_frozen_timers_ledge_early_jump_request_expires_before_the_climb_ends() {
+        // Tırmanışın başında (bitişten tampon süresinden çok önce) basılan Space sönmeli:
+        // tırmanış bitince oyuncu zıplamamalı.
+        for spot in FROZEN_SPOTS {
+            for j in frozen_early_presses(FROZEN_JUMP_BUFFER) {
+                let run = frozen_run(spot, j, false);
+                let jump = run.jump_step();
+                assert!(
+                    jump.is_none(),
+                    "tırmanışta basılan zıplama tampon süresi geçtikten sonra ateşlendi: {}, zıplama {}. adım",
+                    run.when(),
+                    jump.unwrap_or(0)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_frozen_timers_ledge_early_drop_request_expires_before_the_climb_ends() {
+        // Tırmanışın başında basılan S + Space sönmeli: tırmanış bitince oyuncu çıktığı
+        // platformdan inmemeli, üstünde ayakta kalmalı.
+        for j in frozen_early_presses(DROP_THROUGH_TIME) {
+            let run = frozen_run(FrozenSpot::PlatformEdge, j, true);
+            let fall = run.drop_step();
+            assert!(
+                fall.is_none(),
+                "tırmanışta basılan inme isteği süresi geçtikten sonra uygulandı: oyuncu çıktığı platformdan indi: {}, inme {}. adım",
+                run.when(),
+                fall.unwrap_or(0)
+            );
+            let last = run.samples.last().unwrap();
+            assert!(
+                last.grounded && (last.feet - run.spot.top()).abs() < 0.1,
+                "tırmanış bitince oyuncu platformun üstünde ayakta kalmalı: {}, son ayak y {:.2}, yerde {}",
+                run.when(),
+                last.feet,
+                last.grounded
+            );
+        }
+    }
+
+    #[test]
+    fn test_frozen_timers_control_ledge_late_jump_request_still_fires_at_the_climb_end() {
+        // Karar (b)'nin öbür yüzü ("tırmanıştan zıplayarak çıkma"): tırmanışın son tampon
+        // penceresinde basılan Space sönmemeli, tırmanış biter bitmez zıplatmalı. "Tırmanış
+        // başlarken isteği sil" gibi bir çözüm bunu kırar.
+        for spot in FROZEN_SPOTS {
+            for j in frozen_late_presses(FROZEN_JUMP_BUFFER) {
+                let run = frozen_run(spot, j, false);
+                let jump = run.jump_step();
+                assert!(
+                    jump.is_some_and(|step| step <= run.end + 3),
+                    "tırmanışın son tampon penceresinde basılan zıplama tırmanış bitince ateşlenmedi: {}, zıplama {:?}. adım",
+                    run.when(),
+                    jump
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_frozen_timers_control_ledge_late_drop_request_still_drops_at_the_climb_end() {
+        // Aynı kural inme isteği için (karar (b): drop_through_timer da işlemeye devam eder,
+        // süre içinde biterse istek uygulanır). Tasarımda inme isteğinin geç basışı ayrıca yazılı
+        // değil: bu, karar (b)'nin metninden çıkarılan yorumdur (açık seçim).
+        for j in frozen_late_presses(DROP_THROUGH_TIME) {
+            let run = frozen_run(FrozenSpot::PlatformEdge, j, true);
+            let fall = run.drop_step();
+            assert!(
+                fall.is_some_and(|step| step <= run.end + 3),
+                "tırmanışın son süre penceresinde basılan inme isteği tırmanış bitince uygulanmadı: {}, inme {:?}. adım",
+                run.when(),
+                fall
+            );
+        }
+    }
+
+    #[test]
+    fn test_frozen_timers_control_press_right_after_the_climb_jumps_at_once() {
+        // Tırmanış bittikten sonra basılan Space, kancadan sonraki normal yoldur: ayaktaki
+        // oyuncu aynı adımda zıplar. Sayaç mantığına eklenen bir kanca bunu bozmamalı.
+        for spot in FROZEN_SPOTS {
+            let run = frozen_run(spot, frozen_climb_steps() + 1, false);
+            assert_eq!(
+                run.press,
+                run.end + 1,
+                "Kurulum: basış tırmanıştan sonraki ilk adımda olmalı"
+            );
+            assert_eq!(
+                run.jump_step(),
+                Some(run.end + 1),
+                "tırmanış bittikten sonra basılan zıplama aynı adımda ateşlenmeli: {}",
+                run.when()
+            );
+        }
+    }
+
+    #[test]
+    fn test_frozen_timers_control_ledge_climb_still_ends_at_ledge_climb_time() {
+        // Bekleyen istekler tırmanışı ne uzatmalı ne kesmeli: süre LEDGE_CLIMB_TIME, bitişte
+        // oyuncu yüzeyin üstünde ayakta (zıplama ya da inme bir sonraki adımda başlar).
+        let cases = [
+            (FrozenSpot::PlatformEdge, 1, false),
+            (FrozenSpot::PlatformEdge, 1, true),
+            (FrozenSpot::PlatformEdge, frozen_climb_steps(), true),
+            (FrozenSpot::WallTop, 1, false),
+            (FrozenSpot::WallTop, frozen_climb_steps(), false),
+        ];
+        for (spot, j, down) in cases {
+            let run = frozen_run(spot, j, down);
+            assert_eq!(
+                run.end - run.grab,
+                frozen_climb_steps(),
+                "tırmanış LEDGE_CLIMB_TIME ({} sn = {} adım) sürmeli (S: {}): {}",
+                LEDGE_CLIMB_TIME,
+                frozen_climb_steps(),
+                down,
+                run.when()
+            );
+            let at_end = run.samples[run.end - 1];
+            assert!(
+                at_end.grounded && (at_end.feet - spot.top()).abs() < 0.1,
+                "tırmanış bitince oyuncu yüzeyin üstünde ayakta olmalı (S: {}): {}, ayak y {:.2}, yerde {}",
+                down,
+                run.when(),
+                at_end.feet,
+                at_end.grounded
+            );
+        }
+    }
+
+    #[test]
+    fn test_frozen_timers_control_jump_buffer_counts_down_one_step_at_a_time_outside_a_climb() {
+        // Tırmanışta olmayan oyuncunun sayacı bugünkü gibi adım başına bir kez azalır
+        // (çift azaltma ya da hiç azaltmama tampon süresini bozar).
+        let (mut app, world) = ladder_plugin_app();
+        spawn_floor(&mut app, -8, 12, 0.0);
+        let player = spawn_climber(&mut app, world, Player::default(), 0.0, FLOOR_TOP + 10.0 * TILE);
+        press(&mut app, KeyCode::Space);
+        let samples = ladder_run(&mut app, player, 8);
+        for (i, s) in samples.iter().enumerate() {
+            let expected = FROZEN_JUMP_BUFFER - (i + 1) as f32 * FIXED_DT;
+            assert!(
+                (s.jump_buffer - expected).abs() < 1e-5,
+                "havadaki oyuncunun jump_buffer'ı adım başına bir azalmalı: {}. adımda beklenen {:.4}, çıkan {:.4}",
+                i + 1,
+                expected,
+                s.jump_buffer
+            );
+        }
+    }
+
+    #[test]
+    fn test_frozen_timers_control_drop_timer_counts_down_one_step_at_a_time_outside_a_climb() {
+        let (mut app, world) = drop_ledge_scene();
+        let player = spawn_climber(&mut app, world, standing(), 8.0, PLATFORM_TOP);
+        press(&mut app, KeyCode::KeyS);
+        press(&mut app, KeyCode::Space);
+        let samples = ladder_run(&mut app, player, 6);
+        for (i, s) in samples.iter().enumerate() {
+            let expected = DROP_THROUGH_TIME - (i + 1) as f32 * FIXED_DT;
+            assert!(
+                (s.drop_timer - expected).abs() < 1e-5,
+                "tırmanışta olmayan oyuncunun drop_through_timer'ı adım başına bir azalmalı: {}. adımda beklenen {:.4}, çıkan {:.4}",
+                i + 1,
+                expected,
+                s.drop_timer
+            );
+        }
+    }
+
+    // Yalnız player_gravity_and_jump: oyuncu verilen durumla bir adım koşar.
+    fn frozen_gravity_step(state: Player) -> LadderSample {
+        let mut app = App::new();
+        let mut time = Time::<Fixed>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(FIXED_DT));
+        app.insert_resource(time);
+        app.add_systems(Update, player_gravity_and_jump);
+        let player = app.world_mut().spawn((state, Transform::default())).id();
+        app.update();
+        ladder_sample(&app, player)
+    }
+
+    #[test]
+    fn test_frozen_timers_control_gravity_leaves_ledge_climbing_player_alone() {
+        // Sayaçlar tırmanışta da işlese bile tırmanan oyuncuya yerçekimi ve zıplama işlemez:
+        // konumu player_ledge_climb yönetir. Sayaçlar bu testin konusu değil.
+        let state = |climbing: bool, grounded: bool| Player {
+            ledge_climb: climbing.then_some(LedgeClimb {
+                from: Vec2::ZERO,
+                to: Vec2::new(0.0, TILE),
+                elapsed: 0.0,
+            }),
+            is_grounded: grounded,
+            velocity: Vec2::ZERO,
+            jump_buffer: FROZEN_JUMP_BUFFER / 2.0,
+            drop_through_timer: DROP_THROUGH_TIME / 2.0,
+            ..default()
+        };
+
+        let control = frozen_gravity_step(state(false, false));
+        assert!(
+            control.vel.y < 0.0,
+            "Kontrol: tırmanmayan oyuncuya yerçekimi işler"
+        );
+
+        for grounded in [false, true] {
+            let s = frozen_gravity_step(state(true, grounded));
+            assert_eq!(
+                s.vel,
+                Vec2::ZERO,
+                "Tırmanırken (yerde: {}) yerçekimi de zıplama da hızı değiştirmemeli",
+                grounded
+            );
+            assert_eq!(
+                s.grounded, grounded,
+                "Tırmanırken (yerde: {}) is_grounded'a dokunulmamalı",
+                grounded
+            );
+        }
+    }
+
+    #[test]
+    fn test_frozen_timers_ladder_counters_keep_running_in_the_gravity_system() {
+        // Yalnız player_gravity_and_jump. Merdivendeki oyuncunun jump_buffer ve
+        // drop_through_timer'ı da adım başına dt kadar azalmalı (karar (b)); tampon süresi dolunca
+        // sönmeli. Yerçekimi, zıplama ve is_grounded'ın merdivende değişmemesi
+        // test_ladder_guard_gravity_leaves_climbing_player_alone'da sınanır.
+        // Gerçek zincirde bu hata görünmez: player_ladder, merdivendeki oyuncunun sayaçlarını
+        // gravity'den önce sıfırlar ya da tüketir. Bu yüzden birim düzeyinde sabitlendi.
+        for grounded in [false, true] {
+            let mut app = App::new();
+            let mut time = Time::<Fixed>::default();
+            time.advance_by(std::time::Duration::from_secs_f32(FIXED_DT));
+            app.insert_resource(time);
+            app.add_systems(Update, player_gravity_and_jump);
+            let player = app
+                .world_mut()
+                .spawn((
+                    Player {
+                        on_ladder: true,
+                        is_grounded: grounded,
+                        velocity: CLIMB_UP,
+                        jump_buffer: FROZEN_JUMP_BUFFER,
+                        drop_through_timer: DROP_THROUGH_TIME,
+                        ..default()
+                    },
+                    Transform::default(),
+                ))
+                .id();
+
+            app.update();
+            let first = ladder_sample(&app, player);
+            assert!(
+                (first.jump_buffer - (FROZEN_JUMP_BUFFER - FIXED_DT)).abs() < 1e-6,
+                "Merdivende (yerde: {}) jump_buffer donmuş: bir adım sonra beklenen {:.4}, çıkan {:.4}",
+                grounded,
+                FROZEN_JUMP_BUFFER - FIXED_DT,
+                first.jump_buffer
+            );
+            assert!(
+                (first.drop_timer - (DROP_THROUGH_TIME - FIXED_DT)).abs() < 1e-6,
+                "Merdivende (yerde: {}) drop_through_timer donmuş: bir adım sonra beklenen {:.4}, çıkan {:.4}",
+                grounded,
+                DROP_THROUGH_TIME - FIXED_DT,
+                first.drop_timer
+            );
+
+            let expiry = (FROZEN_JUMP_BUFFER.max(DROP_THROUGH_TIME) / FIXED_DT).ceil() as usize + 2;
+            for _ in 0..expiry {
+                app.update();
+            }
+            let last = ladder_sample(&app, player);
+            assert!(
+                last.jump_buffer <= 0.0 && last.drop_timer <= 0.0,
+                "Merdivende (yerde: {}) {} adım sonra iki istek de sönmüş olmalı: jump_buffer {:.4}, drop_through_timer {:.4}",
+                grounded,
+                expiry + 1,
+                last.jump_buffer,
+                last.drop_timer
+            );
+        }
     }
 }
