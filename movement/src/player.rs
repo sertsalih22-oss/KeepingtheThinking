@@ -14,6 +14,11 @@ pub const JUMP_HEIGHT: f32 = 3.3 * TILE;
 pub const PLAYER_BODY_SIZE: Vec2 = Vec2::new(2.0 * TILE, 4.0 * TILE);
 pub const PLAYER_HALF_SIZE: Vec2 = Vec2::new(0.8 * TILE, 1.9 * TILE);
 pub const JUMP_TIME_TO_APEX: f32 = 0.27;
+// Değişken zıplama: yükselirken tuş bırakıldıysa yerçekiminin çarpıldığı katsayı.
+// Geçici: değeri oyunda seçilecek.
+pub const JUMP_CUT_GRAVITY: f32 = 2.5;
+// Zıplama tuşları.
+pub const JUMP_KEYS: [KeyCode; 3] = [KeyCode::Space, KeyCode::ArrowUp, KeyCode::KeyW];
 // Aşağı + zıplama ile platformdan inerken platformların yok sayıldığı süre (sn).
 pub const DROP_THROUGH_TIME: f32 = 0.15;
 
@@ -85,6 +90,14 @@ impl LedgeClimb {
     pub fn is_finished(&self) -> bool {
         self.elapsed >= LEDGE_CLIMB_TIME
     }
+}
+
+// Süren bir zıplama. Yerden ya da merdivenden kalkışta açılır; tepede, yere inişte, merdivene
+// tutununca ve kenara tırmanınca kapanır.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Jump {
+    // Bu zıplamada zıplama tuşu bırakıldı mı. Bir kez açılır, zıplama bitene kadar kapanmaz.
+    pub released: bool,
 }
 
 // find_ladder'ın sonucu: kutunun değdiği merdiven sütunu.
@@ -299,6 +312,8 @@ pub struct Player {
     pub on_ladder: bool,
     // Platformdan iniş sürüyor: inişin başında açılır, yere basınca kapanır.
     pub todown: bool,
+    // Some iken oyuncu bir zıplamanın yükseliş evresinde (değişken zıplama).
+    pub jump: Option<Jump>,
 }
 
 impl Player {
@@ -331,6 +346,7 @@ impl Default for Player {
             climb_dir: 0.0,
             on_ladder: false,
             todown: false,
+            jump: None,
             half_size: PLAYER_HALF_SIZE,
         }
     }
@@ -684,6 +700,23 @@ pub fn player_input(
             }
         }
 
+        // =========================================================================
+        // 🎯 [GÖREV: Değişken Zıplama / Bırakma - MUSTAFA'NIN SAHASI]
+        // Sıra: 2/3 (önce 1/3: durum açılmadan işlenecek bir şey yoktur)
+        // Girdi: keyboard, JUMP_KEYS, player.jump
+        // Oyunda görünen: yükselirken tuşu bırakmak hiçbir şeyi değiştirmiyor.
+        // Kural: Zıplama durumu açıkken tuş bırakılmışsa durumun "bırakıldı" işaretini aç.
+        // 1. "Basılı": JUMP_KEYS'ten herhangi biri basılı. Biri bırakılıp öbürü tutuluyorsa
+        //    bırakılmış sayılmaz.
+        // 2. İşaret burada yalnız açılır, hiç kapatılmaz: havada yeniden basmak artmış
+        //    yerçekimini geri almaz.
+        // 3. Durum yoksa hiçbir şey yapma: durumu bu sistem açmaz.
+        // 4. "Bu karede bırakıldı" olayına değil, tuşun şu anki hâline bak. Olay tek karede
+        //    görünür: fizik adımı düşmeyen karede ya da kalkıştan önce bırakılan tuş kaybolur.
+        // Doğrulama: cargo test test_variable_jump_  (bu adımdan sonra 3 yeni test hâlâ
+        //    kırmızı kalır: merdiven, 3/3'ün işi)
+        // =========================================================================
+
         // GLOBAL COORDINATE PHYSICS
     }
 }
@@ -751,6 +784,25 @@ pub fn player_gravity_and_jump(
             player.is_grounded = false;
             player.todown = true;
         }
+        // =========================================================================
+        // 🎯 [GÖREV: Değişken Zıplama / Durum ve Yerçekimi - MUSTAFA'NIN SAHASI]
+        // Sıra: 1/3
+        // Girdi: player.jump, player.velocity.y, player.is_grounded, player.ledge_climb,
+        //        gravity, dt, JUMP_CUT_GRAVITY (dosyanın başında)
+        // Oyunda görünen: tuşa kısa da uzun da bassan aynı zıplama (3,11 karo).
+        // Kural:
+        // 1. Açılış: yerden kalkış anında yeni bir durum başlar, "bırakıldı" kapalı. Önceden
+        //    kalmış bir durum olsa bile yenisi temiz başlar.
+        // 2. Seçim: durum açık, "bırakıldı" açık ve oyuncu yükseliyorsa yerçekimi
+        //    JUMP_CUT_GRAVITY katıdır. Hıza doğrudan dokunulmaz: yükselme birden kesilmez.
+        // 3. Tepe: yükseliş bittiyse (dikey hız sıfır ya da aşağı; tavana çarpan da) durum
+        //    kapanır ve düşüş bugünkü yerçekimiyle olur.
+        // 4. Yere iniş ve kenara tırmanma da durumu kapatır. Nereye yazacağın senin seçimin.
+        //    Yukarıdaki erken çıkışlara dikkat: atlanan satır o adımda çalışmaz.
+        //    (Merdiven 3/3'te.)
+        // Doğrulama: cargo test test_variable_jump_  (bu adımdan sonra 12 yeni test hâlâ
+        //    kırmızı kalır: onlar 2/3 ve 3/3'ün işi)
+        // =========================================================================
         // Yuvarlanırken zıplama başlamaz; istek bekler, süresi dolmadan ayağa kalkılırsa çalışır.
         if player.is_grounded && player.jump_buffer > 0.0 && player.roll.is_none() {
             player.velocity.y = player.jump_power;
@@ -1200,6 +1252,18 @@ pub fn player_ladder(
             let strip_center = Vec2::new(pos.x, feet- LADDER_FOOT_REACH / 2.0);
             let strip_half = Vec2::new(half_size.x,LADDER_FOOT_REACH/2.0);
             let grap_down = player.climb_dir < 0.0 && player.is_grounded && find_ladder(strip_center, strip_half, &ladders).is_some() && rect_is_free(pos- Vec2::Y * LADDER_FOOT_REACH, half_size, &blocking);
+            // =========================================================================
+            // 🎯 [GÖREV: Değişken Zıplama / Merdiven - MUSTAFA'NIN SAHASI]
+            // Sıra: 3/3
+            // Girdi: player.jump; aşağıdaki iki yer: tutunma (hemen altta) ve merdivenden
+            //        atlama (jump_power'ın yazıldığı dal)
+            // Oyunda görünen: merdivenden atlayış, tuşa kısa da bassan hep tam yükseklikte.
+            // Kural:
+            // 1. Merdivenden atlama da yerden kalkış gibi yeni bir zıplama başlatır
+            //    ("bırakıldı" kapalı).
+            // 2. Merdivene tutunmak süren zıplamayı bitirir: durum kapanır.
+            // Doğrulama: cargo test test_variable_jump_, sonra tam paket: cargo test
+            // =========================================================================
             if grap_up || grap_down {
                 player.on_ladder = true;
                 player.is_grounded = false;
@@ -7297,4 +7361,636 @@ mod tests {
             );
         }
     }
+
+    // ---- Değişken zıplama (test_variable_jump_)
+    // Gerçek PlayerPlugin zinciri ve klavye. Ölçü: ayakların kalkış noktasından yüksekliği.
+
+    // Kısa zıplamanın kabul sınırları (yalnız tap_is_a_short_jump ve one_step_press). Bırakılma
+    // zıplamanın başladığı adımda da bir adım sonra da görülebilir: iki yazılış da bu aralıkta
+    // kalır. İkisi birden ancak JUMP_CUT_GRAVITY 2,23..2,54 arasındayken sığar; katsayı bunun
+    // dışına çıkarsa bu iki testin sınırları Mustafa'nın kararıyla güncellenir.
+    const SHORT_JUMP_MIN: f32 = 1.11 * TILE;
+    const SHORT_JUMP_MAX: f32 = 1.5 * TILE;
+
+    // Bir fizik adımında normal yerçekiminin dikey hızdan aldığı pay (px/sn).
+    fn normal_pull() -> f32 {
+        jump_gravity(JUMP_HEIGHT, JUMP_TIME_TO_APEX) * FIXED_DT
+    }
+
+    // Artmış yerçekimi `seen` numaralı adımdan itibaren işlerse zıplamanın tepesi: 64 Hz'te adım
+    // adım integrasyon (ilk adım 1).
+    fn cut_jump_apex(seen: usize) -> f32 {
+        let mut velocity = jump_velocity(JUMP_HEIGHT, JUMP_TIME_TO_APEX);
+        let mut height = 0.0;
+        for step in 1.. {
+            let weight = if step >= seen { JUMP_CUT_GRAVITY } else { 1.0 };
+            velocity -= normal_pull() * weight;
+            if velocity <= 0.0 {
+                break;
+            }
+            height += velocity * FIXED_DT;
+        }
+        height
+    }
+
+    // Tuş hiç bırakılmadan bugünkü tam zıplamanın tepesi.
+    fn full_jump_apex() -> f32 {
+        cut_jump_apex(usize::MAX)
+    }
+
+    // Düz zeminde ayakta duran oyuncu.
+    fn variable_scene() -> (App, Entity) {
+        let (mut app, world) = ladder_plugin_app();
+        spawn_floor(&mut app, -20, 20, 0.0);
+        let player = spawn_climber(&mut app, world, standing(), 0.0, FLOOR_TOP);
+        (app, player)
+    }
+
+    // Merdivenin ortasında asılı oyuncunun ayak y'si.
+    const LADDER_JUMP_FEET: f32 = 2.0 * TILE;
+
+    fn variable_ladder_scene(state: Player) -> (App, Entity) {
+        let (mut app, world) = ladder_plugin_app();
+        ladder_scene(&mut app);
+        let player = spawn_climber(&mut app, world, state, LADDER_X, LADDER_JUMP_FEET);
+        (app, player)
+    }
+
+    fn feet_of(app: &App, player: Entity) -> f32 {
+        ladder_sample(app, player).feet
+    }
+
+    fn jump_state(app: &App, player: Entity) -> Option<Jump> {
+        app.world().get::<Player>(player).unwrap().jump
+    }
+
+    // Bir adımın sonunda görülenler.
+    #[derive(Clone, Copy, Debug)]
+    struct JumpSample {
+        feet: f32,
+        vel_y: f32,
+        grounded: bool,
+        on_ladder: bool,
+        ledge: bool,
+        state: Option<Jump>,
+    }
+
+    fn jump_step(app: &mut App, player: Entity) -> JumpSample {
+        let s = ladder_step(app, player);
+        JumpSample {
+            feet: s.feet,
+            vel_y: s.vel.y,
+            grounded: s.grounded,
+            on_ladder: s.on_ladder,
+            ledge: s.ledge,
+            state: jump_state(app, player),
+        }
+    }
+
+    // Bir uçuş: her adımdan önce `keys(app, adım)` klavyeyi oynatır (ilk adım 1). Oyuncu havalanıp
+    // yeniden yere basınca biter. samples[i] = i + 1. adımın sonu.
+    fn flight(app: &mut App, player: Entity, mut keys: impl FnMut(&mut App, usize)) -> Vec<JumpSample> {
+        let mut samples: Vec<JumpSample> = Vec::new();
+        for step in 1..=200 {
+            keys(app, step);
+            let airborne = samples.iter().any(|s| !s.grounded);
+            samples.push(jump_step(app, player));
+            if airborne && samples.last().unwrap().grounded {
+                return samples;
+            }
+        }
+        panic!("Kurulum: oyuncu 200 adımda havalanıp yere inmedi");
+    }
+
+    fn rise_of(samples: &[JumpSample], start_feet: f32) -> f32 {
+        samples.iter().map(|s| s.feet).fold(start_feet, f32::max) - start_feet
+    }
+
+    // `key` `held` adım boyunca basılı tutulur. held = 0: ilk fizik adımından önce basılıp
+    // bırakılır.
+    fn hold(key: KeyCode, held: usize) -> impl FnMut(&mut App, usize) {
+        move |app, step| {
+            if step == 1 {
+                press(app, key);
+            }
+            if step == held + 1 {
+                release(app, key);
+            }
+        }
+    }
+
+    // Tuş hiç bırakılmaz.
+    const NEVER: usize = 1000;
+
+    fn ground_jump(key: KeyCode, held: usize) -> Vec<JumpSample> {
+        let (mut app, player) = variable_scene();
+        flight(&mut app, player, hold(key, held))
+    }
+
+    fn ground_apex(key: KeyCode, held: usize) -> f32 {
+        rise_of(&ground_jump(key, held), FLOOR_TOP)
+    }
+
+    fn assert_short_jump(apex: f32, what: &str) {
+        assert!(
+            (SHORT_JUMP_MIN..=SHORT_JUMP_MAX).contains(&apex),
+            "{}: kısa zıplama {:.2}..{:.2} karo olmalı, oyuncu {:.2} karo yükseldi",
+            what,
+            SHORT_JUMP_MIN / TILE,
+            SHORT_JUMP_MAX / TILE,
+            apex / TILE
+        );
+    }
+
+    // `held` adım basılı kalan tuşun bırakılışı `held + 1`. adımda ya da bir sonrakinde görülür.
+    // Katsayı kaç olursa olsun tepe bu iki anın arasında kalır.
+    fn assert_released_jump(apex: f32, held: usize, what: &str) {
+        let (lowest, highest) = (cut_jump_apex(held + 1), cut_jump_apex(held + 2));
+        assert!(
+            (lowest - 0.01..=highest + 0.01).contains(&apex),
+            "{}: bırakılan zıplama {:.2}..{:.2} karo olmalı, oyuncu {:.2} karo yükseldi",
+            what,
+            lowest / TILE,
+            highest / TILE,
+            apex / TILE
+        );
+    }
+
+    fn assert_full_jump(apex: f32, what: &str) {
+        assert!(
+            (apex - full_jump_apex()).abs() < 0.01,
+            "{}: tam zıplama {:.2} karo olmalı, oyuncu {:.2} karo yükseldi",
+            what,
+            full_jump_apex() / TILE,
+            apex / TILE
+        );
+    }
+
+    // `from` numaralı adımdan itibaren, yükselerek girilen her havadaki adımda artmış yerçekimi.
+    fn assert_heavy_while_rising(samples: &[JumpSample], from: usize, what: &str) {
+        let expected = normal_pull() * JUMP_CUT_GRAVITY;
+        let mut checked = 0;
+        for step in from..=samples.len() {
+            let (before, now) = (samples[step - 2], samples[step - 1]);
+            if before.vel_y <= 0.0 || now.grounded {
+                continue;
+            }
+            checked += 1;
+            let lost = before.vel_y - now.vel_y;
+            assert!(
+                (lost - expected).abs() < 1e-2,
+                "{}: tuş bırakıldı ama {}. adımda yerçekimi artmadı: hız {:.1} azaldı, beklenen {:.1}",
+                what,
+                step,
+                lost,
+                expected
+            );
+        }
+        assert!(checked > 0, "Kurulum: {}: {}. adımdan sonra yükselen adım kalmadı", what, from);
+    }
+
+    // Tepeden sonra her havadaki adımda yerçekimi bugünküyle aynı.
+    fn assert_normal_fall(samples: &[JumpSample], what: &str) {
+        let mut checked = 0;
+        for step in 2..=samples.len() {
+            let (before, now) = (samples[step - 2], samples[step - 1]);
+            if before.vel_y > 0.0 || before.grounded || now.grounded {
+                continue;
+            }
+            checked += 1;
+            let lost = before.vel_y - now.vel_y;
+            assert!(
+                (lost - normal_pull()).abs() < 1e-2,
+                "{}: düşüş değişti: {}. adımda hız {:.1} azaldı, bugünkü {:.1}",
+                what,
+                step,
+                lost,
+                normal_pull()
+            );
+        }
+        assert!(checked > 0, "Kurulum: {}: düşüş adımı yok", what);
+    }
+
+    #[test]
+    fn test_variable_jump_held_key_reaches_todays_full_height() {
+        for key in JUMP_KEYS {
+            assert_full_jump(ground_apex(key, NEVER), &format!("{:?} basılı tutuluyor", key));
+        }
+    }
+
+    #[test]
+    fn test_variable_jump_tap_is_a_short_jump() {
+        for key in JUMP_KEYS {
+            assert_short_jump(
+                ground_apex(key, 0),
+                &format!("{:?} basılıp hemen bırakıldı", key),
+            );
+        }
+    }
+
+    #[test]
+    fn test_variable_jump_one_step_press_is_a_short_jump() {
+        for key in JUMP_KEYS {
+            assert_short_jump(
+                ground_apex(key, 1),
+                &format!("{:?} tek fizik adımı basılı kaldı", key),
+            );
+        }
+    }
+
+    #[test]
+    fn test_variable_jump_longer_press_never_jumps_lower() {
+        let mut previous = ground_apex(KeyCode::Space, 0);
+        for held in 1..=24 {
+            let apex = ground_apex(KeyCode::Space, held);
+            assert!(
+                apex >= previous - 0.01,
+                "{} adımlık basış {} adımlıktan alçak zıplattı: {:.2} < {:.2} px",
+                held,
+                held - 1,
+                apex,
+                previous
+            );
+            previous = apex;
+        }
+    }
+
+    #[test]
+    fn test_variable_jump_longer_press_jumps_higher() {
+        let apexes: Vec<f32> = [2, 4, 8, NEVER]
+            .into_iter()
+            .map(|held| ground_apex(KeyCode::Space, held))
+            .collect();
+        assert!(
+            apexes.windows(2).all(|pair| pair[1] > pair[0] + 1.0),
+            "Basış uzadıkça zıplama yükselmeli (2, 4, 8 adım ve hiç bırakmadan): tepeler {:?} px",
+            apexes
+        );
+    }
+
+    #[test]
+    fn test_variable_jump_release_raises_gravity_without_cutting_the_speed() {
+        for key in JUMP_KEYS {
+            let samples = ground_jump(key, 4);
+            let heaviest = normal_pull() * JUMP_CUT_GRAVITY;
+            for step in 2..=samples.len() {
+                let (before, now) = (samples[step - 2], samples[step - 1]);
+                if now.grounded {
+                    continue;
+                }
+                let lost = before.vel_y - now.vel_y;
+                assert!(
+                    lost <= heaviest + 1e-2,
+                    "{:?}: {}. adımda yükselme hızı birden kesildi: {:.1} azaldı, en fazla {:.1}",
+                    key,
+                    step,
+                    lost,
+                    heaviest
+                );
+            }
+            // Tuş 5. adımdan önce bırakıldı; 6. adımdan itibaren artmış yerçekimi kesin işliyor.
+            assert_heavy_while_rising(&samples, 6, &format!("{:?}", key));
+        }
+    }
+
+    #[test]
+    fn test_variable_jump_fall_uses_todays_gravity() {
+        for held in [0, 1, 4, 8, NEVER] {
+            assert_normal_fall(
+                &ground_jump(KeyCode::Space, held),
+                &format!("{} adımlık basış", held),
+            );
+        }
+    }
+
+    #[test]
+    fn test_variable_jump_pressing_again_does_not_restore_height() {
+        let released_apex = ground_apex(KeyCode::Space, 2);
+        assert_released_jump(released_apex, 2, "Space 2 adım basılı kalıp bırakıldı");
+        // Aynı tuşa ya da başka bir zıplama tuşuna yeniden basıp tutmak.
+        for again in JUMP_KEYS {
+            let (mut app, player) = variable_scene();
+            let mut first = hold(KeyCode::Space, 2);
+            let samples = flight(&mut app, player, |app, step| {
+                first(app, step);
+                if step == 4 {
+                    press(app, again);
+                }
+            });
+            let apex = rise_of(&samples, FLOOR_TOP);
+            assert!(
+                (apex - released_apex).abs() < 0.01,
+                "Bırakıp {:?} tuşuna yeniden basmak tepeyi yükseltti: {:.2} karo, basmadan {:.2} karo",
+                again,
+                apex / TILE,
+                released_apex / TILE
+            );
+        }
+    }
+
+    #[test]
+    fn test_variable_jump_any_held_jump_key_counts_as_held() {
+        for (kept, dropped) in [
+            (KeyCode::Space, KeyCode::KeyW),
+            (KeyCode::KeyW, KeyCode::Space),
+            (KeyCode::ArrowUp, KeyCode::Space),
+            (KeyCode::Space, KeyCode::ArrowUp),
+        ] {
+            let what = format!("{:?} tutuluyor, {:?} bırakıldı", kept, dropped);
+            let (mut app, player) = variable_scene();
+            let samples = flight(&mut app, player, |app, step| {
+                if step == 1 {
+                    press(app, kept);
+                    press(app, dropped);
+                }
+                if step == 3 {
+                    release(app, dropped);
+                }
+                if step == 8 {
+                    release(app, kept);
+                }
+            });
+            for step in 2..=7 {
+                let lost = samples[step - 2].vel_y - samples[step - 1].vel_y;
+                assert!(
+                    (lost - normal_pull()).abs() < 1e-2,
+                    "{}: öbür zıplama tuşu hâlâ basılıyken {}. adımda yerçekimi arttı: hız {:.1} azaldı, beklenen {:.1}",
+                    what,
+                    step,
+                    lost,
+                    normal_pull()
+                );
+            }
+            assert_heavy_while_rising(&samples, 9, &format!("{}, sonra {:?} de bırakıldı", what, kept));
+        }
+    }
+
+    #[test]
+    fn test_variable_jump_ladder_jump_held_reaches_full_height() {
+        let (mut app, player) = variable_ladder_scene(climbing());
+        let samples = flight(&mut app, player, hold(KeyCode::Space, NEVER));
+        assert_full_jump(rise_of(&samples, LADDER_JUMP_FEET), "Merdivenden atlama, Space tutuluyor");
+    }
+
+    #[test]
+    fn test_variable_jump_ladder_jump_tap_is_a_short_jump() {
+        for held in [0, 1] {
+            let (mut app, player) = variable_ladder_scene(climbing());
+            let samples = flight(&mut app, player, hold(KeyCode::Space, held));
+            assert_released_jump(
+                rise_of(&samples, LADDER_JUMP_FEET),
+                held,
+                &format!("Merdivenden atlama, Space {} adım basılı", held),
+            );
+            assert_normal_fall(&samples, "Merdivenden kısa atlama");
+        }
+    }
+
+    #[test]
+    fn test_variable_jump_release_in_a_frame_without_a_step_is_not_lost() {
+        // Bırakma, fizik adımı düşmeyen bir karede oldu: kare biterken just_released silinir,
+        // sonraki adım yalnız tuşun artık basılı olmadığını görür.
+        let (mut app, player) = variable_scene();
+        let samples = flight(&mut app, player, |app, step| {
+            if step == 1 {
+                press(app, KeyCode::Space);
+            }
+            if step == 5 {
+                release(app, KeyCode::Space);
+                app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear();
+            }
+        });
+        assert_released_jump(
+            rise_of(&samples, FLOOR_TOP),
+            4,
+            "Fizik adımı düşmeyen karede bırakılan Space",
+        );
+    }
+
+    #[test]
+    fn test_variable_jump_buffered_tap_released_before_landing_is_a_short_jump() {
+        // Oyuncu zeminin 6 px üstünde düşerken basıp bırakır: zıplama inince, tampondan gelir.
+        let (mut app, world) = ladder_plugin_app();
+        spawn_floor(&mut app, -20, 20, 0.0);
+        let player = spawn_climber(&mut app, world, Player::default(), 0.0, FLOOR_TOP + 6.0);
+        press(&mut app, KeyCode::Space);
+        release(&mut app, KeyCode::Space);
+        let mut landed_at = None;
+        let mut apex: f32 = 0.0;
+        for _ in 0..80 {
+            let s = jump_step(&mut app, player);
+            if s.grounded {
+                landed_at.get_or_insert(s.feet);
+            }
+            if let Some(feet) = landed_at {
+                apex = apex.max(s.feet - feet);
+            }
+        }
+        assert_released_jump(apex, 0, "İnişten önce basılıp bırakılan tampon zıplaması");
+    }
+
+    #[test]
+    fn test_variable_jump_next_jump_forgets_the_previous_release() {
+        // 1. Kısa zıplamanın ardından tutulan tuş tam zıplatır.
+        let (mut app, player) = variable_scene();
+        let short = flight(&mut app, player, hold(KeyCode::Space, 0));
+        assert_released_jump(rise_of(&short, FLOOR_TOP), 0, "İlk zıplama");
+        // İniş ayağı zemine tam oturtmayabilir: ikinci yükseklik indiği yerden ölçülür.
+        let landed = feet_of(&app, player);
+        let full = flight(&mut app, player, hold(KeyCode::Space, NEVER));
+        assert_full_jump(rise_of(&full, landed), "Kısa zıplamadan sonraki tutulan zıplama");
+
+        // 2. Kapanmadan kalmış bir durum olsa bile yeni zıplama baştan başlar: yerden ve
+        //    merdivenden.
+        let stale = Some(Jump { released: true });
+        let ground = Player { jump: stale, ..standing() };
+        let ladder = Player { jump: stale, ..climbing() };
+        for (what, scene) in [
+            ("yerden", {
+                let (mut app, world) = ladder_plugin_app();
+                spawn_floor(&mut app, -20, 20, 0.0);
+                let player = spawn_climber(&mut app, world, ground, 0.0, FLOOR_TOP);
+                (app, player, FLOOR_TOP)
+            }),
+            ("merdivenden", {
+                let (app, player) = variable_ladder_scene(ladder);
+                (app, player, LADDER_JUMP_FEET)
+            }),
+        ] {
+            let (mut app, player, start) = scene;
+            press(&mut app, KeyCode::Space);
+            let first = jump_step(&mut app, player);
+            assert_eq!(
+                first.state,
+                Some(Jump { released: false }),
+                "{} zıplama eski \"bırakıldı\" işaretiyle başladı: tuş tutulduğu hâlde kısa zıplar",
+                what
+            );
+            let mut highest = first.feet;
+            for _ in 0..60 {
+                highest = highest.max(jump_step(&mut app, player).feet);
+            }
+            assert_full_jump(highest - start, &format!("Eski işaretten sonra {} zıplama", what));
+        }
+    }
+
+    #[test]
+    fn test_variable_jump_state_closes_at_the_apex() {
+        for held in [2, NEVER] {
+            let samples = ground_jump(KeyCode::Space, held);
+            assert!(
+                samples[0].state.is_some(),
+                "Zıplama başladı ama \"zıplıyor\" durumu açılmadı: tuşu bırakmak tepeyi değiştiremez"
+            );
+            for step in 2..=samples.len() {
+                if samples[step - 2].vel_y <= 0.0 {
+                    assert_eq!(
+                        samples[step - 1].state,
+                        None,
+                        "{}. adımda oyuncu düşüyor ama zıplama durumu hâlâ açık",
+                        step
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_variable_jump_ceiling_bonk_falls_with_normal_gravity() {
+        // Tavanın alt kenarı başın 12 px üstünde.
+        let ceiling_bottom = FLOOR_TOP + 2.0 * H.y + 12.0;
+        for held in [0, NEVER] {
+            let (mut app, player) = variable_scene();
+            spawn_floor(&mut app, -2, 2, ceiling_bottom + TILE / 2.0);
+            let samples = flight(&mut app, player, hold(KeyCode::Space, held));
+            let apex = rise_of(&samples, FLOOR_TOP);
+            assert!(apex <= 12.6, "Kurulum: oyuncu tavana çarpmalı, {:.2} px yükseldi", apex);
+            assert_normal_fall(&samples, &format!("Tavana çarpan zıplama ({} adım basılı)", held));
+            assert_eq!(
+                samples.last().unwrap().state,
+                None,
+                "Tavana çarpıp inen oyuncuda zıplama durumu açık kaldı"
+            );
+        }
+    }
+
+    #[test]
+    fn test_variable_jump_landing_closes_the_state() {
+        // Durum elle verilmez. Önce serbest zıplamada açıldığı görülür.
+        let (mut app, player) = variable_scene();
+        press(&mut app, KeyCode::Space);
+        assert!(
+            jump_step(&mut app, player).state.is_some(),
+            "Zıplama başladı ama \"zıplıyor\" durumu açılmadı"
+        );
+        // Sonra tavanın başa tam değdiği yerde zıplanır: oyuncu aynı adımda yine yerdedir ve
+        // tepeden düşüş hiç yaşanmaz.
+        for held in [0, NEVER] {
+            let (mut app, player) = variable_scene();
+            spawn_floor(&mut app, -2, 2, FLOOR_TOP + 2.0 * H.y + TILE / 2.0);
+            let mut keys = hold(KeyCode::Space, held);
+            keys(&mut app, 1);
+            let first = jump_step(&mut app, player);
+            assert!(
+                first.grounded && first.feet <= FLOOR_TOP + 0.5,
+                "Kurulum: tavan başa değiyor, oyuncu aynı adımda yerde olmalı"
+            );
+            keys(&mut app, 2);
+            let second = jump_step(&mut app, player);
+            assert!(second.grounded, "Kurulum: oyuncu yerde kalmalı");
+            assert_eq!(
+                second.state, None,
+                "Yere inen oyuncuda zıplama durumu açık kaldı ({} adım basılı)",
+                held
+            );
+        }
+    }
+
+    #[test]
+    fn test_variable_jump_nothing_but_a_takeoff_opens_the_state() {
+        // Zıplamadan yukarı giden oyuncu (ileride savrulma), hiçbir tuş basılı değil.
+        let (mut app, world) = ladder_plugin_app();
+        spawn_floor(&mut app, -20, 20, 0.0);
+        let thrown = Player {
+            velocity: Vec2::new(0.0, 300.0),
+            ..default()
+        };
+        let player = spawn_climber(&mut app, world, thrown, 0.0, FLOOR_TOP + 4.0 * TILE);
+        let mut before = 300.0;
+        for step in 1..=6 {
+            let s = jump_step(&mut app, player);
+            let lost = before - s.vel_y;
+            assert!(
+                (lost - normal_pull()).abs() < 1e-2,
+                "Zıplamayan oyuncuya {}. adımda başka yerçekimi işledi: hız {:.1} azaldı, beklenen {:.1}",
+                step,
+                lost,
+                normal_pull()
+            );
+            assert_eq!(
+                s.state, None,
+                "{}. adımda zıplamayan oyuncuda zıplama durumu açıldı",
+                step
+            );
+            before = s.vel_y;
+        }
+    }
+
+    #[test]
+    fn test_variable_jump_grabbing_a_ladder_closes_the_state() {
+        // Merdivenin dibinden zıplayıp havada W ile tutunmak.
+        let (mut app, world) = ladder_plugin_app();
+        ladder_scene(&mut app);
+        let player = spawn_climber(&mut app, world, standing(), LADDER_X, FLOOR_TOP);
+        press(&mut app, KeyCode::Space);
+        let mut before = jump_step(&mut app, player);
+        for _ in 0..3 {
+            before = jump_step(&mut app, player);
+        }
+        assert!(
+            !before.on_ladder && before.vel_y > 0.0,
+            "Kurulum: oyuncu yükseliyor olmalı"
+        );
+        assert!(
+            before.state.is_some(),
+            "Zıplayan oyuncuda \"zıplıyor\" durumu açık değil"
+        );
+        release(&mut app, KeyCode::Space);
+        press(&mut app, KeyCode::KeyW);
+        let grab = jump_step(&mut app, player);
+        assert!(grab.on_ladder, "Kurulum: W merdivene tutundurmalı");
+        let s = jump_step(&mut app, player);
+        assert!(s.on_ladder, "Kurulum: oyuncu merdivende kalmalı");
+        assert_eq!(s.state, None, "Merdivene tutunan oyuncuda zıplama durumu açık kaldı");
+    }
+
+    #[test]
+    fn test_variable_jump_climbing_a_ledge_closes_the_state() {
+        for spot in FROZEN_SPOTS {
+            let (mut app, player) = frozen_scene(spot);
+            press(&mut app, KeyCode::KeyD);
+            press(&mut app, KeyCode::Space);
+            let mut samples = vec![jump_step(&mut app, player)];
+            while !samples.last().unwrap().ledge {
+                assert!(samples.len() < 150, "Kurulum: {:?}: oyuncu kenara tutunamadı", spot);
+                samples.push(jump_step(&mut app, player));
+            }
+            assert!(
+                samples[0].state.is_some(),
+                "{:?}: zıplayan oyuncuda \"zıplıyor\" durumu açık değil",
+                spot
+            );
+            // Tutunma adımından sonraki ilk adımdan tırmanışın sonrasına kadar.
+            for step in 1..=frozen_climb_steps() + 3 {
+                assert_eq!(
+                    jump_step(&mut app, player).state,
+                    None,
+                    "{:?}: kenara tırmanan oyuncuda zıplama durumu açık kaldı (tutunmadan {} adım sonra)",
+                    spot,
+                    step
+                );
+            }
+        }
+    }
+
 }
